@@ -33,7 +33,8 @@ namespace storage
         RC testConflict(int access_num);
         RC testTreeWinnerOverride();
         RC testTreeSiblingIsolation();
-        RC testTreeConflictOnExistingRow();
+        RC testTreeExploratoryRootRead();
+        RC testTreeWinnerRefreshUpdate();
         RC testTreeConflictOnAbsentInsert();
         RC testTreeAbortCleanup();
 

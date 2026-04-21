@@ -35,15 +35,22 @@ namespace storage
 		return rc;
 	}
 
-	void Row_occ::read_committed(row_t * data) {
+	void Row_occ::read_committed(row_t * data, uint64_t * wts_out) {
 		assert(data != nullptr);
 		pthread_mutex_lock(_latch);
 		data->copy(_row);
+		if (wts_out != nullptr) {
+			*wts_out = wts;
+		}
 		pthread_mutex_unlock(_latch);
 	}
 
 	void Row_occ::latch() {
 		pthread_mutex_lock( _latch );
+	}
+
+	uint64_t Row_occ::current_wts() const {
+		return wts;
 	}
 
 	bool Row_occ::validate(uint64_t ts) {

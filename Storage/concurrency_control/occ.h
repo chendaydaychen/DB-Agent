@@ -32,8 +32,9 @@ namespace storage
 	public:
 		void 				init(row_t * row);
 		RC 					access(txn_man * txn, TsType type);
-		void				read_committed(row_t * data);
+		void				read_committed(row_t * data, uint64_t * wts_out = nullptr);
 		void 				latch();
+		uint64_t			current_wts() const;
 		// ts is the start_ts of the validating txn
 		bool				validate(uint64_t ts);
 		void				write(row_t * data, uint64_t ts);

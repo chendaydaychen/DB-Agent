@@ -1,6 +1,7 @@
 #include "tree_txn.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace storage {
@@ -80,7 +81,7 @@ bool build_tree_commit_plan(const TreeTxnState *state, TreeCommitPlan &plan) {
     plan.winner_branch_id = state->winner_branch_id;
 
     std::unordered_map<std::string, StagedWrite> merged_writes;
-    std::set<std::pair<std::string, uint64_t>> normal_seen;
+    std::map<std::pair<std::string, uint64_t>, NormalReadDep> merged_reads;
     std::set<std::pair<uint64_t, std::string>> boundary_seen;
 
     for (const BranchState *branch : path) {
@@ -89,8 +90,20 @@ bool build_tree_commit_plan(const TreeTxnState *state, TreeCommitPlan &plan) {
         }
         for (const auto &dep : branch->normal_reads) {
             auto key = std::make_pair(dep.table_name, dep.primary_key);
-            if (normal_seen.insert(key).second) {
-                plan.normal_reads.push_back(dep);
+            auto it = merged_reads.find(key);
+            if (it == merged_reads.end()) {
+                merged_reads.emplace(key, dep);
+                continue;
+            }
+            NormalReadDep &current = it->second;
+            const bool upgrade_to_strict =
+                current.read_kind == TreeReadKind::EXPLORATORY_READ
+                && dep.read_kind == TreeReadKind::STRICT_READ;
+            const bool newer_same_kind =
+                current.read_kind == dep.read_kind
+                && dep.read_wts >= current.read_wts;
+            if (upgrade_to_strict || newer_same_kind) {
+                current = dep;
             }
         }
         for (const auto &dep : branch->boundary_reads) {
@@ -99,6 +112,11 @@ bool build_tree_commit_plan(const TreeTxnState *state, TreeCommitPlan &plan) {
                 plan.boundary_reads.push_back(dep);
             }
         }
+    }
+
+    plan.normal_reads.reserve(merged_reads.size());
+    for (const auto &entry : merged_reads) {
+        plan.normal_reads.push_back(entry.second);
     }
 
     plan.final_writes.reserve(merged_writes.size());

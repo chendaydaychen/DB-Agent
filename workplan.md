@@ -39,3 +39,32 @@
 
 验证集大小
 abort原因
+
+迭代 1：先救实验
+
+目标：让 16 分支 success rate 回来
+
+做这三件事：
+
+NormalReadDep 加 read_wts
+tree_commit() 改成只严格验证 winner-path 的 STRICT_READ + final_writes
+root common_keys 先按 EXPLORATORY_READ 处理，不进入严格 abort 条件
+
+预期：
+
+16 分支 success rate 明显回升
+TREE 吞吐重新拉开 baseline
+迭代 2：补正协议
+
+目标：让 TREE 从“长 OCC”变成“winner-aware certification”
+
+做这三件事：
+
+加 certify_ts
+TWINNER 后短认证窗口
+tree_commit() 两阶段重写
+
+预期：
+
+分支数上升时 success rate 下降速度变缓
+结果更符合你们理论

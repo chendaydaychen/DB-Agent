@@ -172,13 +172,13 @@ namespace server
                 if (rc == Rc::OK) send_all(client_fd, "OK BRANCH " + std::to_string(branch_id) + "\n");
                 else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
                 else send_all(client_fd, "ERR TBRANCH_FAIL\n");
-            } else if (cmd == "TGET") {
+            } else if (cmd == "TGET" || cmd == "TGETS") {
                 if (!in_txn || !tree_mode) {
                     send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
                     continue;
                 }
                 if (parts.size() != 3) {
-                    send_all(client_fd, "ERR USAGE TGET <branch_id> <key>\n");
+                    send_all(client_fd, "ERR USAGE TGET/TGETS <branch_id> <key>\n");
                     continue;
                 }
                 uint32_t branch_id = 0;
@@ -187,10 +187,12 @@ namespace server
                     continue;
                 }
                 std::string val;
-                auto rc = tree_get(tx, branch_id, parts[2], val);
+                auto rc = (cmd == "TGETS")
+                    ? tree_get_strict(tx, branch_id, parts[2], val)
+                    : tree_get(tx, branch_id, parts[2], val);
                 if (rc == Rc::OK) send_all(client_fd, "OK VALUE " + val + "\n");
                 else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
-                else send_all(client_fd, "ERR TGET_FAIL\n");
+                else send_all(client_fd, cmd == "TGETS" ? "ERR TGETS_FAIL\n" : "ERR TGET_FAIL\n");
             } else if (cmd == "TPUT") {
                 if (!in_txn || !tree_mode) {
                     send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");

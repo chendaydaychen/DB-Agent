@@ -75,8 +75,10 @@ namespace storage
 			return testTreeWinnerOverride();
 		case TREE_SIBLING_ISOLATION:
 			return testTreeSiblingIsolation();
-		case TREE_CONFLICT_EXISTING:
-			return testTreeConflictOnExistingRow();
+		case TREE_EXPLORATORY_ROOT_READ:
+			return testTreeExploratoryRootRead();
+		case TREE_WINNER_REFRESH_UPDATE:
+			return testTreeWinnerRefreshUpdate();
 		case TREE_CONFLICT_ABSENT_INSERT:
 			return testTreeConflictOnAbsentInsert();
 		case TREE_ABORT_CLEANUP:
@@ -207,7 +209,7 @@ namespace storage
 		return RCOK;
 	}
 
-	RC TestTxnMan::testTreeConflictOnExistingRow() {
+	RC TestTxnMan::testTreeExploratoryRootRead() {
 		const std::string key = "4";
 		RC rc = tree_begin();
 		assert(rc == RCOK);
@@ -227,8 +229,45 @@ namespace storage
 		rc = tree_select_winner(0);
 		assert(rc == RCOK);
 		rc = tree_commit();
-		assert(rc == Abort);
+		assert(rc == RCOK);
 		assert(committed_value(_wl, key) == "external_existing");
+		return RCOK;
+	}
+
+	RC TestTxnMan::testTreeWinnerRefreshUpdate() {
+		const std::string key = "6";
+		RC rc = tree_begin();
+		assert(rc == RCOK);
+
+		uint32_t branch_id = 0;
+		rc = tree_create_branch(0, branch_id);
+		assert(rc == RCOK);
+
+		std::string read_value;
+		rc = tree_read(branch_id, key, read_value);
+		assert(rc == RCOK);
+		assert(!read_value.empty());
+		rc = tree_write(branch_id, key, "branch_speculative");
+		assert(rc == RCOK);
+
+		thread_t * ext_thd = nullptr;
+		TestTxnMan * ext_txn = alloc_txn(_wl, ext_thd);
+		rc = ext_txn->Write(key, "external_refresh");
+		assert(rc == RCOK);
+		rc = ext_txn->finish(RCOK);
+		assert(rc == RCOK);
+
+		rc = tree_select_winner(branch_id);
+		assert(rc == RCOK);
+		rc = tree_read(0, key, read_value);
+		assert(rc == RCOK);
+		assert(read_value == "external_refresh");
+
+		rc = tree_write(branch_id, key, "winner_refresh");
+		assert(rc == RCOK);
+		rc = tree_commit();
+		assert(rc == RCOK);
+		assert(committed_value(_wl, key) == "winner_refresh");
 		return RCOK;
 	}
 

@@ -42,6 +42,10 @@ bool branch_is_writable(const BranchState * branch) {
 		&& (branch->status == TreeBranchStatus::ACTIVE || branch->status == TreeBranchStatus::WINNER);
 }
 
+TreeReadKind default_tree_read_kind() {
+	return TreeReadKind::EXPLORATORY_READ;
+}
+
 void free_snapshot_row(row_t * row) {
 	if (row == nullptr) {
 		return;
@@ -70,9 +74,61 @@ row_t * find_visible_read_row(const TreeTxnState * state, uint32_t branch_id, ui
 	return nullptr;
 }
 
-void add_normal_dep(BranchState & branch, row_t * row) {
-	for (const auto & dep : branch.normal_reads) {
+const NormalReadDep * find_visible_read_dep(const TreeTxnState * state, uint32_t branch_id, uint64_t key_hash, const std::string & key) {
+	const BranchState * branch = get_branch_state(state, branch_id);
+	while (branch != nullptr) {
+		for (const auto & dep : branch->normal_reads) {
+			if (dep.orig_row == nullptr || dep.primary_key != key_hash) {
+				continue;
+			}
+			char * existing_key = dep.orig_row->get_value(0);
+			if (existing_key != nullptr && key == existing_key) {
+				return &dep;
+			}
+		}
+		if (branch->branch_id == branch->parent_branch_id) {
+			break;
+		}
+		branch = get_branch_state(state, branch->parent_branch_id);
+	}
+	return nullptr;
+}
+
+const NormalReadDep * find_latest_visible_read_dep(const TreeTxnState * state, uint32_t branch_id, uint64_t key_hash, const std::string & key) {
+	const NormalReadDep * latest = nullptr;
+	const BranchState * branch = get_branch_state(state, branch_id);
+	while (branch != nullptr) {
+		for (const auto & dep : branch->normal_reads) {
+			if (dep.orig_row == nullptr || dep.primary_key != key_hash) {
+				continue;
+			}
+			char * existing_key = dep.orig_row->get_value(0);
+			if (existing_key == nullptr || key != existing_key) {
+				continue;
+			}
+			if (latest == nullptr
+				|| dep.read_wts > latest->read_wts
+				|| (dep.read_wts == latest->read_wts
+					&& dep.read_kind == TreeReadKind::STRICT_READ
+					&& latest->read_kind != TreeReadKind::STRICT_READ)) {
+				latest = &dep;
+			}
+		}
+		if (branch->branch_id == branch->parent_branch_id) {
+			break;
+		}
+		branch = get_branch_state(state, branch->parent_branch_id);
+	}
+	return latest;
+}
+
+void add_normal_dep(BranchState & branch, row_t * row, uint64_t read_wts, TreeReadKind read_kind) {
+	for (auto & dep : branch.normal_reads) {
 		if (dep.orig_row == row) {
+			dep.read_wts = read_wts;
+			if (read_kind == TreeReadKind::STRICT_READ) {
+				dep.read_kind = TreeReadKind::STRICT_READ;
+			}
 			return;
 		}
 	}
@@ -80,6 +136,8 @@ void add_normal_dep(BranchState & branch, row_t * row) {
 	dep.orig_row = row;
 	dep.table_name = row->get_table_name();
 	dep.primary_key = row->get_primary_key();
+	dep.read_wts = read_wts;
+	dep.read_kind = read_kind;
 	branch.normal_reads.push_back(dep);
 }
 
@@ -96,37 +154,7 @@ void add_boundary_dep(BranchState & branch, uint64_t key_hash, const std::string
 	branch.boundary_reads.push_back(dep);
 }
 
-RC load_committed_row(txn_man * txn, const std::string & key, row_t *& row_out, std::string * value_out) {
-	row_out = nullptr;
-	INDEX * the_index = get_data_index(txn);
-	if (the_index == nullptr) {
-		return ERROR;
-	}
-
-	itemid_t * item = txn->index_read(the_index, txn_man::hash_key(key), 0);
-	if (item == nullptr) {
-		return ERROR;
-	}
-
-	row_t * row = static_cast<row_t *>(item->location);
-	if (row == nullptr) {
-		return Abort;
-	}
-
-	char * read_key = row->get_value(0);
-	if (!read_key || strcmp(read_key, key.c_str()) != 0) {
-		return Abort;
-	}
-
-	if (value_out != nullptr) {
-		char * read_val = row->get_value(1);
-		*value_out = read_val ? std::string(read_val) : "";
-	}
-	row_out = row;
-	return RCOK;
-}
-
-RC load_committed_snapshot(txn_man * txn, const std::string & key, row_t *& row_out, std::string * value_out) {
+RC load_committed_row(txn_man * txn, const std::string & key, row_t *& row_out, std::string * value_out, uint64_t * read_wts_out = nullptr) {
 	row_out = nullptr;
 	INDEX * the_index = get_data_index(txn);
 	if (the_index == nullptr) {
@@ -145,7 +173,7 @@ RC load_committed_snapshot(txn_man * txn, const std::string & key, row_t *& row_
 
 	row_t * snapshot = (row_t *) mem_allocator.alloc(sizeof(row_t), row->get_part_id());
 	snapshot->init(row->get_table(), row->get_part_id(), row->get_row_id());
-	row->manager->read_committed(snapshot);
+	row->manager->read_committed(snapshot, read_wts_out);
 
 	char * read_key = snapshot->get_value(0);
 	if (!read_key || strcmp(read_key, key.c_str()) != 0) {
@@ -157,7 +185,6 @@ RC load_committed_snapshot(txn_man * txn, const std::string & key, row_t *& row_
 		char * read_val = snapshot->get_value(1);
 		*value_out = read_val ? std::string(read_val) : "";
 	}
-
 	free_snapshot_row(snapshot);
 	row_out = row;
 	return RCOK;
@@ -470,7 +497,7 @@ RC txn_man::tree_create_branch(uint32_t parent_branch_id, uint32_t &branch_id_ou
 	return RCOK;
 }
 
-RC txn_man::tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table) {
+RC txn_man::tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table, bool force_strict) {
 	(void)table;
 	value_out.clear();
 	if (tree_state == nullptr || !tree_state->active) {
@@ -490,9 +517,10 @@ RC txn_man::tree_read(uint32_t branch_id, const std::string &key, std::string &v
 
 	row_t * row = nullptr;
 	std::string committed_value;
-	RC rc = load_committed_snapshot(this, key, row, &committed_value);
+	uint64_t read_wts = 0;
+	RC rc = load_committed_row(this, key, row, &committed_value, &read_wts);
 	if (rc == RCOK) {
-		add_normal_dep(*branch, row);
+		add_normal_dep(*branch, row, read_wts, force_strict ? TreeReadKind::STRICT_READ : default_tree_read_kind());
 		value_out = committed_value;
 		return RCOK;
 	}
@@ -518,7 +546,12 @@ RC txn_man::tree_write(uint32_t branch_id, const std::string &key, const std::st
 	uint64_t key_hash = hash_key(key);
 	const StagedWrite * visible = find_visible_write(tree_state, branch_id, key);
 	if (visible != nullptr) {
+		const NormalReadDep * read_dep = find_latest_visible_read_dep(tree_state, branch_id, key_hash, key);
 		StagedWrite staged = *visible;
+		if (staged.kind == StagedWriteKind::UPDATE_EXISTING && staged.orig_row != nullptr && read_dep != nullptr) {
+			add_normal_dep(*branch, staged.orig_row, read_dep->read_wts, TreeReadKind::STRICT_READ);
+			staged.base_wts = read_dep->read_wts;
+		}
 		staged.value_str = value;
 		branch->staged_writes[key] = staged;
 		return RCOK;
@@ -526,25 +559,33 @@ RC txn_man::tree_write(uint32_t branch_id, const std::string &key, const std::st
 
 	row_t * cached_row = find_visible_read_row(tree_state, branch_id, key_hash, key);
 	if (cached_row != nullptr) {
+		const NormalReadDep * read_dep = find_latest_visible_read_dep(tree_state, branch_id, key_hash, key);
+		if (read_dep != nullptr) {
+			add_normal_dep(*branch, cached_row, read_dep->read_wts, TreeReadKind::STRICT_READ);
+		}
 		StagedWrite staged;
 		staged.kind = StagedWriteKind::UPDATE_EXISTING;
 		staged.key_str = key;
 		staged.value_str = value;
 		staged.key_hash = key_hash;
 		staged.orig_row = cached_row;
+		staged.base_wts = read_dep ? read_dep->read_wts : 0;
 		branch->staged_writes[key] = staged;
 		return RCOK;
 	}
 
 	row_t * row = nullptr;
-	RC rc = load_committed_row(this, key, row, nullptr);
+	uint64_t read_wts = 0;
+	RC rc = load_committed_row(this, key, row, nullptr, &read_wts);
 	if (rc == RCOK) {
+		add_normal_dep(*branch, row, read_wts, TreeReadKind::STRICT_READ);
 		StagedWrite staged;
 		staged.kind = StagedWriteKind::UPDATE_EXISTING;
 		staged.key_str = key;
 		staged.value_str = value;
 		staged.key_hash = key_hash;
 		staged.orig_row = row;
+		staged.base_wts = read_wts;
 		branch->staged_writes[key] = staged;
 		return RCOK;
 	}
@@ -612,22 +653,47 @@ RC txn_man::tree_commit() {
 	}
 
 	std::vector<row_t *> validate_rows;
+	std::unordered_map<row_t *, uint64_t> expected_wts;
 	for (const auto & dep : plan.normal_reads) {
-		if (dep.orig_row != nullptr) {
-			validate_rows.push_back(dep.orig_row);
+		if (dep.read_kind != TreeReadKind::STRICT_READ || dep.orig_row == nullptr) {
+			continue;
 		}
+		auto it = expected_wts.find(dep.orig_row);
+		if (it != expected_wts.end() && it->second != dep.read_wts) {
+			reset_tree_state();
+			return Abort;
+		}
+		expected_wts[dep.orig_row] = dep.read_wts;
+		validate_rows.push_back(dep.orig_row);
 	}
 	for (const auto & write : plan.final_writes) {
 		if (write.kind == StagedWriteKind::UPDATE_EXISTING && write.orig_row != nullptr) {
+			auto it = expected_wts.find(write.orig_row);
+			if (it != expected_wts.end() && it->second != write.base_wts) {
+				reset_tree_state();
+				return Abort;
+			}
+			expected_wts[write.orig_row] = write.base_wts;
 			validate_rows.push_back(write.orig_row);
 		}
 	}
 
 	std::vector<row_t *> latched_rows;
-	RC rc = occ_man.validate_rows_with_latch(validate_rows, start_ts, latched_rows);
-	if (rc != RCOK) {
-		reset_tree_state();
-		return Abort;
+	occ_man.sort_accesses_for_validation(validate_rows);
+	validate_rows.erase(std::unique(validate_rows.begin(), validate_rows.end()), validate_rows.end());
+	RC rc = RCOK;
+	for (row_t * row : validate_rows) {
+		row->manager->latch();
+		latched_rows.push_back(row);
+		auto expected_it = expected_wts.find(row);
+		if (expected_it == expected_wts.end()) {
+			continue;
+		}
+		if (row->manager->current_wts() != expected_it->second) {
+			occ_man.release_latched_rows(latched_rows);
+			reset_tree_state();
+			return Abort;
+		}
 	}
 
 	std::vector<BucketHeader *> buckets_to_lock;

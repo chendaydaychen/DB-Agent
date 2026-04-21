@@ -19,10 +19,17 @@ enum class TreeBranchStatus {
     MERGED
 };
 
+enum class TreeReadKind {
+    EXPLORATORY_READ,
+    STRICT_READ
+};
+
 struct NormalReadDep {
     row_t *orig_row {nullptr};
     std::string table_name;
     uint64_t primary_key {0};
+    uint64_t read_wts {0};
+    TreeReadKind read_kind {TreeReadKind::STRICT_READ};
 };
 
 struct BoundaryReadDep {
@@ -42,6 +49,7 @@ struct StagedWrite {
     std::string value_str;
     uint64_t key_hash {0};
     row_t *orig_row {nullptr};
+    uint64_t base_wts {0};
 };
 
 struct BranchState {

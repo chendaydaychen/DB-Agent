@@ -20,6 +20,7 @@ EOL = "\n"
 DEFAULT_WORKERS = 16
 DEFAULT_TASKS_PER_WORKER = 200
 DEFAULT_MAX_RETRIES = 2
+DEFAULT_TASK_SEED = 20260425
 
 DEFAULT_TRADITIONAL_HOT_KEYS = 8
 
@@ -146,6 +147,10 @@ def cmd_tget(branch_id: int, key: str) -> str:
     return "TGET {} {}{}".format(branch_id, key, EOL)
 
 
+def cmd_tgets(branch_id: int, key: str) -> str:
+    return "TGETS {} {}{}".format(branch_id, key, EOL)
+
+
 def cmd_tput(branch_id: int, key: str, value: str) -> str:
     return "TPUT {} {} {}{}".format(branch_id, key, value, EOL)
 
@@ -249,6 +254,33 @@ def logical_throughput(result: RunResult) -> float:
     return result.stats.logical_success / result.elapsed_sec
 
 
+def attempt_count(result: RunResult) -> int:
+    extra = result.stats.extra
+    if result.scenario == "traditional_txn":
+        return extra.get("txn_attempts", 0)
+    if result.scenario == "agent_probing":
+        if result.mode == "tree":
+            return extra.get("tree_txn_attempts", 0)
+        return extra.get("probe_txn_attempts", 0) + extra.get("final_txn_attempts", 0)
+    if result.scenario == "agent_speculative":
+        if result.mode == "tree":
+            return extra.get("tree_spec_txn_attempts", 0)
+        return extra.get("spec_probe_txn_attempts", 0) + extra.get("final_txn_attempts", 0)
+    if result.scenario == "agent_spec_shortcert":
+        if result.mode == "tree":
+            return extra.get("tree_spec_txn_attempts", 0)
+        return extra.get("spec_probe_txn_attempts", 0) + extra.get("final_sc_txn_attempts", 0)
+    if result.scenario == "agent_tree_ablation":
+        return extra.get("tree_spec_txn_attempts", 0)
+    return 0
+
+
+def attempt_tps(result: RunResult) -> float:
+    if result.elapsed_sec <= 0:
+        return 0.0
+    return attempt_count(result) / result.elapsed_sec
+
+
 def success_rate(result: RunResult) -> float:
     if result.total_tasks <= 0:
         return 0.0
@@ -282,6 +314,7 @@ def print_summary_table(results: Sequence[RunResult]) -> None:
         ("scenario", 18),
         ("mode", 12),
         ("tasks", 10),
+        ("attempt_tps", 12),
         ("throughput", 12),
         ("success%", 10),
         ("retries", 10),
@@ -299,6 +332,7 @@ def print_summary_table(results: Sequence[RunResult]) -> None:
                 result.mode.ljust(12),
                 str(result.total_tasks).rjust(10),
                 "n/a".rjust(12),
+                "n/a".rjust(12),
                 "n/a".rjust(10),
                 "n/a".rjust(10),
                 "n/a".rjust(10),
@@ -309,6 +343,7 @@ def print_summary_table(results: Sequence[RunResult]) -> None:
                 result.scenario.ljust(18),
                 result.mode.ljust(12),
                 str(result.total_tasks).rjust(10),
+                "{:.1f}".format(attempt_tps(result)).rjust(12),
                 "{:.1f}".format(logical_throughput(result)).rjust(12),
                 "{:.1f}".format(success_rate(result)).rjust(10),
                 "{:.2f}".format(avg_retry_per_task(result)).rjust(10),
@@ -333,6 +368,8 @@ def print_run_result(result: RunResult) -> None:
 
     print("\n===== METRICS =====")
     print("logical_tasks_total  : {}".format(result.total_tasks))
+    print("txn_attempts_total   : {}".format(attempt_count(result)))
+    print("attempt_tps          : {:.2f} txn/s".format(attempt_tps(result)))
     print("logical_success/fail : {}/{}".format(result.stats.logical_success, result.stats.logical_fail))
     print("logical_success_rate : {:.2f}%".format(success_rate(result)))
     print("logical_throughput   : {:.2f} tasks/s".format(logical_throughput(result)))
@@ -457,6 +494,39 @@ def build_agent_task_plan(
             )
         )
     return plans
+
+
+def tree_get_cmd(branch_id: int, key: str, strict: bool = False) -> str:
+    return cmd_tgets(branch_id, key) if strict else cmd_tget(branch_id, key)
+
+
+def build_agent_task_batches(
+    workers: int,
+    tasks_per_worker: int,
+    seed: int,
+    common_key_names: Sequence[str],
+    hint_prefix: str,
+    hot_buckets: int,
+    branches: int,
+    branch_retouch_keys: int,
+) -> List[List[List[AgentBranchPlan]]]:
+    batches: List[List[List[AgentBranchPlan]]] = []
+    for tid in range(workers):
+        rng = random.Random(seed + tid)
+        worker_tasks: List[List[AgentBranchPlan]] = []
+        for _ in range(tasks_per_worker):
+            worker_tasks.append(
+                build_agent_task_plan(
+                    rng=rng,
+                    common_key_names=common_key_names,
+                    hint_prefix=hint_prefix,
+                    hot_buckets=hot_buckets,
+                    branches=branches,
+                    branch_retouch_keys=branch_retouch_keys,
+                )
+            )
+        batches.append(worker_tasks)
+    return batches
 
 
 def execute_plain_increment(cli: SessionClient, key: str, tree_mode: bool, stats: Stats) -> bool:
@@ -655,6 +725,132 @@ def execute_final_baseline_txn(
         raise
 
 
+def execute_final_baseline_shortcert_txn(
+    cli: SessionClient,
+    winner_plan: AgentBranchPlan,
+    stats: Stats,
+) -> bool:
+    active = False
+    try:
+        stats.extra["final_sc_txn_attempts"] += 1
+
+        resp = cli.request(cmd_start())
+        if not is_ok(resp):
+            stats.extra["final_sc_start_fail"] += 1
+            return False
+        active = True
+        stats.extra["final_sc_start_ok"] += 1
+
+        resp = cli.request(cmd_get(winner_plan.hint_key))
+        hint_value = parse_int_from_resp(resp)
+        if hint_value is None:
+            stats.extra["final_sc_hint_read_fail"] += 1
+            if active:
+                abort_or_raise(cli, stats)
+            return False
+        stats.extra["final_sc_hint_read_ok"] += 1
+
+        resp = cli.request(cmd_put(winner_plan.hint_key, str(hint_value + 1)))
+        if not is_ok(resp):
+            stats.extra["final_sc_write_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return False
+        stats.extra["final_sc_write_ok"] += 1
+
+        resp = cli.request(cmd_commit())
+        active = False
+        if is_ok(resp):
+            stats.extra["final_sc_commit_ok"] += 1
+            return True
+        if is_abort(resp):
+            stats.extra["txn_abort_resp"] += 1
+            return False
+        stats.extra["final_sc_commit_fail"] += 1
+        return False
+    except Exception:
+        if active:
+            if safe_abort(cli):
+                stats.extra["abort_ok"] += 1
+            else:
+                stats.extra["abort_fail"] += 1
+        raise
+
+
+def execute_probe_txn_with_write(
+    cli: SessionClient,
+    common_key_names: Sequence[str],
+    plan: AgentBranchPlan,
+    stats: Stats,
+) -> Optional[int]:
+    active = False
+    try:
+        stats.extra["spec_probe_txn_attempts"] += 1
+
+        resp = cli.request(cmd_start())
+        if not is_ok(resp):
+            stats.extra["spec_probe_start_fail"] += 1
+            return None
+        active = True
+        stats.extra["spec_probe_start_ok"] += 1
+
+        for key in common_key_names:
+            resp = cli.request(cmd_get(key))
+            if parse_int_from_resp(resp) is None:
+                stats.extra["spec_probe_shared_read_fail"] += 1
+                if active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["spec_probe_shared_read_ok"] += 1
+
+        resp = cli.request(cmd_get(plan.hint_key))
+        hint_value = parse_int_from_resp(resp)
+        if hint_value is None:
+            stats.extra["spec_probe_hint_read_fail"] += 1
+            if active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["spec_probe_hint_read_ok"] += 1
+
+        for key in plan.retouch_keys:
+            resp = cli.request(cmd_get(key))
+            if parse_int_from_resp(resp) is None:
+                stats.extra["spec_probe_retouch_read_fail"] += 1
+                if active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["spec_probe_retouch_read_ok"] += 1
+
+        resp = cli.request(cmd_put(plan.hint_key, str(hint_value + 1)))
+        if not is_ok(resp):
+            stats.extra["spec_probe_write_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["spec_probe_write_ok"] += 1
+
+        if safe_abort(cli):
+            active = False
+            stats.extra["spec_probe_abort_ok"] += 1
+        else:
+            stats.extra["spec_probe_abort_fail"] += 1
+            raise ConnectionError("spec probe ABORT failed")
+        return hint_value
+    except Exception:
+        if active:
+            if safe_abort(cli):
+                stats.extra["abort_ok"] += 1
+            else:
+                stats.extra["abort_fail"] += 1
+        raise
+
+
 def execute_agent_tree_txn(
     cli: SessionClient,
     common_key_names: Sequence[str],
@@ -727,17 +923,6 @@ def execute_agent_tree_txn(
                     return None
                 stats.extra["tree_retouch_read_ok"] += 1
 
-            resp = cli.request(cmd_tput(branch_id, plan.hint_key, str(hint_value + 1)))
-            if not is_ok(resp):
-                stats.extra["tree_write_fail"] += 1
-                if is_abort(resp):
-                    active = False
-                    stats.extra["txn_abort_resp"] += 1
-                elif active:
-                    abort_or_raise(cli, stats)
-                return None
-            stats.extra["tree_write_ok"] += 1
-
             better = (
                 winner_hint_value is None
                 or hint_value < winner_hint_value
@@ -765,6 +950,29 @@ def execute_agent_tree_txn(
             return None
         stats.extra["tree_winner_ok"] += 1
 
+        resp = cli.request(cmd_tget(winner_branch_id, winner_plan.hint_key))
+        winner_refresh_value = parse_int_from_resp(resp)
+        if winner_refresh_value is None:
+            stats.extra["tree_winner_refresh_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["tree_winner_refresh_ok"] += 1
+
+        resp = cli.request(cmd_tput(winner_branch_id, winner_plan.hint_key, str(winner_refresh_value + 1)))
+        if not is_ok(resp):
+            stats.extra["tree_write_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["tree_write_ok"] += 1
+
         resp = cli.request(cmd_tcommit())
         active = False
         if is_ok(resp):
@@ -774,6 +982,160 @@ def execute_agent_tree_txn(
             stats.extra["txn_abort_resp"] += 1
             return None
         stats.extra["tree_commit_fail"] += 1
+        return None
+    except Exception:
+        if active:
+            if safe_abort(cli):
+                stats.extra["abort_ok"] += 1
+            else:
+                stats.extra["abort_fail"] += 1
+        raise
+
+
+def execute_agent_tree_speculative_txn(
+    cli: SessionClient,
+    common_key_names: Sequence[str],
+    branch_plans: Sequence[AgentBranchPlan],
+    stats: Stats,
+    strict_common: bool = False,
+    strict_retouch: bool = False,
+) -> Optional[str]:
+    active = False
+    try:
+        stats.extra["tree_spec_txn_attempts"] += 1
+
+        resp = cli.request(cmd_tstart())
+        if not is_ok(resp):
+            stats.extra["tree_spec_start_fail"] += 1
+            return None
+        active = True
+        stats.extra["tree_spec_start_ok"] += 1
+
+        for key in common_key_names:
+            resp = cli.request(tree_get_cmd(0, key, strict=strict_common))
+            if parse_int_from_resp(resp) is None:
+                stats.extra["tree_spec_root_read_fail"] += 1
+                if active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["tree_spec_root_read_ok"] += 1
+
+        winner_branch_id: Optional[int] = None
+        winner_plan: Optional[AgentBranchPlan] = None
+        winner_hint_value: Optional[int] = None
+
+        for plan in branch_plans:
+            resp = cli.request(cmd_tbranch(0))
+            if not is_ok(resp):
+                stats.extra["tree_spec_branch_create_fail"] += 1
+                if is_abort(resp):
+                    active = False
+                    stats.extra["txn_abort_resp"] += 1
+                elif active:
+                    abort_or_raise(cli, stats)
+                return None
+            branch_id = parse_branch_id_from_resp(resp)
+            if branch_id is None:
+                stats.extra["tree_spec_branch_parse_fail"] += 1
+                if active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["tree_spec_branches_created"] += 1
+
+            resp = cli.request(cmd_tget(branch_id, plan.hint_key))
+            hint_value = parse_int_from_resp(resp)
+            if hint_value is None:
+                stats.extra["tree_spec_hint_read_fail"] += 1
+                if is_abort(resp):
+                    active = False
+                    stats.extra["txn_abort_resp"] += 1
+                elif active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["tree_spec_hint_read_ok"] += 1
+
+            for key in plan.retouch_keys:
+                resp = cli.request(tree_get_cmd(branch_id, key, strict=strict_retouch))
+                if parse_int_from_resp(resp) is None:
+                    stats.extra["tree_spec_retouch_read_fail"] += 1
+                    if is_abort(resp):
+                        active = False
+                        stats.extra["txn_abort_resp"] += 1
+                    elif active:
+                        abort_or_raise(cli, stats)
+                    return None
+                stats.extra["tree_spec_retouch_read_ok"] += 1
+
+            resp = cli.request(cmd_tput(branch_id, plan.hint_key, str(hint_value + 1)))
+            if not is_ok(resp):
+                stats.extra["tree_spec_write_fail"] += 1
+                if is_abort(resp):
+                    active = False
+                    stats.extra["txn_abort_resp"] += 1
+                elif active:
+                    abort_or_raise(cli, stats)
+                return None
+            stats.extra["tree_spec_write_ok"] += 1
+
+            better = (
+                winner_hint_value is None
+                or hint_value < winner_hint_value
+                or (hint_value == winner_hint_value and plan.bucket_id < winner_plan.bucket_id)
+            )
+            if better:
+                winner_branch_id = branch_id
+                winner_plan = plan
+                winner_hint_value = hint_value
+
+        if winner_branch_id is None or winner_plan is None:
+            stats.extra["tree_spec_no_winner"] += 1
+            if active:
+                abort_or_raise(cli, stats)
+            return None
+
+        resp = cli.request(cmd_twinner(winner_branch_id))
+        if not is_ok(resp):
+            stats.extra["tree_spec_winner_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["tree_spec_winner_ok"] += 1
+
+        resp = cli.request(cmd_tget(0, winner_plan.hint_key))
+        winner_refresh_value = parse_int_from_resp(resp)
+        if winner_refresh_value is None:
+            stats.extra["tree_spec_winner_refresh_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["tree_spec_winner_refresh_ok"] += 1
+
+        resp = cli.request(cmd_tput(winner_branch_id, winner_plan.hint_key, str(winner_refresh_value + 1)))
+        if not is_ok(resp):
+            stats.extra["tree_spec_final_write_fail"] += 1
+            if is_abort(resp):
+                active = False
+                stats.extra["txn_abort_resp"] += 1
+            elif active:
+                abort_or_raise(cli, stats)
+            return None
+        stats.extra["tree_spec_final_write_ok"] += 1
+
+        resp = cli.request(cmd_tcommit())
+        active = False
+        if is_ok(resp):
+            stats.extra["tree_spec_commit_ok"] += 1
+            return winner_plan.hint_key
+        if is_abort(resp):
+            stats.extra["txn_abort_resp"] += 1
+            return None
+        stats.extra["tree_spec_commit_fail"] += 1
         return None
     except Exception:
         if active:
@@ -855,17 +1217,13 @@ def agent_baseline_worker(
     host: str,
     port: int,
     common_key_names: Sequence[str],
-    hint_prefix: str,
-    hot_buckets: int,
-    branches: int,
-    branch_retouch_keys: int,
+    assigned_tasks: Sequence[Sequence[AgentBranchPlan]],
     tasks_per_worker: int,
     max_retries: int,
     global_stats: Stats,
     lock: threading.Lock,
 ) -> None:
     stats = Stats()
-    rng = random.Random(20260421 + tid)
     cli: Optional[SessionClient] = None
 
     def ensure_client() -> bool:
@@ -883,16 +1241,8 @@ def agent_baseline_worker(
             return False
 
     try:
-        for _ in range(tasks_per_worker):
+        for task_plans in assigned_tasks:
             task_begin = time.perf_counter()
-            task_plans = build_agent_task_plan(
-                rng=rng,
-                common_key_names=common_key_names,
-                hint_prefix=hint_prefix,
-                hot_buckets=hot_buckets,
-                branches=branches,
-                branch_retouch_keys=branch_retouch_keys,
-            )
             success = False
             retries_used = 0
 
@@ -946,22 +1296,18 @@ def agent_baseline_worker(
             global_stats.merge(stats)
 
 
-def agent_tree_worker(
+def agent_speculative_baseline_worker(
     tid: int,
     host: str,
     port: int,
     common_key_names: Sequence[str],
-    hint_prefix: str,
-    hot_buckets: int,
-    branches: int,
-    branch_retouch_keys: int,
+    assigned_tasks: Sequence[Sequence[AgentBranchPlan]],
     tasks_per_worker: int,
     max_retries: int,
     global_stats: Stats,
     lock: threading.Lock,
 ) -> None:
     stats = Stats()
-    rng = random.Random(20260422 + tid)
     cli: Optional[SessionClient] = None
 
     def ensure_client() -> bool:
@@ -979,16 +1325,249 @@ def agent_tree_worker(
             return False
 
     try:
-        for _ in range(tasks_per_worker):
+        for task_plans in assigned_tasks:
             task_begin = time.perf_counter()
-            task_plans = build_agent_task_plan(
-                rng=rng,
-                common_key_names=common_key_names,
-                hint_prefix=hint_prefix,
-                hot_buckets=hot_buckets,
-                branches=branches,
-                branch_retouch_keys=branch_retouch_keys,
-            )
+            success = False
+            retries_used = 0
+
+            for attempt in range(max_retries + 1):
+                if not ensure_client():
+                    retries_used = attempt + 1
+                    continue
+                try:
+                    winner_plan: Optional[AgentBranchPlan] = None
+                    winner_value: Optional[int] = None
+
+                    for plan in task_plans:
+                        observed = execute_probe_txn_with_write(cli, common_key_names, plan, stats)
+                        if observed is None:
+                            winner_plan = None
+                            break
+                        better = (
+                            winner_value is None
+                            or observed < winner_value
+                            or (observed == winner_value and plan.bucket_id < winner_plan.bucket_id)
+                        )
+                        if better:
+                            winner_plan = plan
+                            winner_value = observed
+
+                    if winner_plan is None:
+                        continue
+
+                    if execute_final_baseline_txn(cli, common_key_names, winner_plan, stats):
+                        stats.logical_success += 1
+                        stats.applied_increments[winner_plan.hint_key] += 1
+                        stats.extra["spec_winner_selected"] += 1
+                        success = True
+                        retries_used = attempt
+                        break
+                except Exception:
+                    stats.exceptions += 1
+                    if cli is not None:
+                        cli.close()
+                    cli = None
+                retries_used = attempt + 1
+
+            if not success:
+                stats.logical_fail += 1
+            stats.retry_count += min(retries_used, max_retries)
+            stats.lat_ms.append((time.perf_counter() - task_begin) * 1000.0)
+    finally:
+        if cli is not None:
+            cli.close()
+        with lock:
+            global_stats.merge(stats)
+
+
+def agent_speculative_shortcert_baseline_worker(
+    tid: int,
+    host: str,
+    port: int,
+    common_key_names: Sequence[str],
+    assigned_tasks: Sequence[Sequence[AgentBranchPlan]],
+    tasks_per_worker: int,
+    max_retries: int,
+    global_stats: Stats,
+    lock: threading.Lock,
+) -> None:
+    stats = Stats()
+    cli: Optional[SessionClient] = None
+
+    def ensure_client() -> bool:
+        nonlocal cli
+        if cli is not None and cli.sock is not None:
+            return True
+        cli = SessionClient(host, port)
+        try:
+            cli.connect()
+            return True
+        except Exception:
+            stats.conn_fail += 1
+            cli.close()
+            cli = None
+            return False
+
+    try:
+        for task_plans in assigned_tasks:
+            task_begin = time.perf_counter()
+            success = False
+            retries_used = 0
+
+            for attempt in range(max_retries + 1):
+                if not ensure_client():
+                    retries_used = attempt + 1
+                    continue
+                try:
+                    winner_plan: Optional[AgentBranchPlan] = None
+                    winner_value: Optional[int] = None
+
+                    for plan in task_plans:
+                        observed = execute_probe_txn_with_write(cli, common_key_names, plan, stats)
+                        if observed is None:
+                            winner_plan = None
+                            break
+                        better = (
+                            winner_value is None
+                            or observed < winner_value
+                            or (observed == winner_value and plan.bucket_id < winner_plan.bucket_id)
+                        )
+                        if better:
+                            winner_plan = plan
+                            winner_value = observed
+
+                    if winner_plan is None:
+                        continue
+
+                    if execute_final_baseline_shortcert_txn(cli, winner_plan, stats):
+                        stats.logical_success += 1
+                        stats.applied_increments[winner_plan.hint_key] += 1
+                        stats.extra["spec_sc_winner_selected"] += 1
+                        success = True
+                        retries_used = attempt
+                        break
+                except Exception:
+                    stats.exceptions += 1
+                    if cli is not None:
+                        cli.close()
+                    cli = None
+                retries_used = attempt + 1
+
+            if not success:
+                stats.logical_fail += 1
+            stats.retry_count += min(retries_used, max_retries)
+            stats.lat_ms.append((time.perf_counter() - task_begin) * 1000.0)
+    finally:
+        if cli is not None:
+            cli.close()
+        with lock:
+            global_stats.merge(stats)
+
+
+def agent_speculative_tree_worker(
+    tid: int,
+    host: str,
+    port: int,
+    common_key_names: Sequence[str],
+    assigned_tasks: Sequence[Sequence[AgentBranchPlan]],
+    tasks_per_worker: int,
+    max_retries: int,
+    global_stats: Stats,
+    lock: threading.Lock,
+    strict_common: bool = False,
+    strict_retouch: bool = False,
+) -> None:
+    stats = Stats()
+    cli: Optional[SessionClient] = None
+
+    def ensure_client() -> bool:
+        nonlocal cli
+        if cli is not None and cli.sock is not None:
+            return True
+        cli = SessionClient(host, port)
+        try:
+            cli.connect()
+            return True
+        except Exception:
+            stats.conn_fail += 1
+            cli.close()
+            cli = None
+            return False
+
+    try:
+        for task_plans in assigned_tasks:
+            task_begin = time.perf_counter()
+            success = False
+            retries_used = 0
+
+            for attempt in range(max_retries + 1):
+                if not ensure_client():
+                    retries_used = attempt + 1
+                    continue
+                try:
+                    committed_key = execute_agent_tree_speculative_txn(
+                        cli,
+                        common_key_names,
+                        task_plans,
+                        stats,
+                        strict_common=strict_common,
+                        strict_retouch=strict_retouch,
+                    )
+                    if committed_key is not None:
+                        stats.logical_success += 1
+                        stats.applied_increments[committed_key] += 1
+                        success = True
+                        retries_used = attempt
+                        break
+                except Exception:
+                    stats.exceptions += 1
+                    if cli is not None:
+                        cli.close()
+                    cli = None
+                retries_used = attempt + 1
+
+            if not success:
+                stats.logical_fail += 1
+            stats.retry_count += min(retries_used, max_retries)
+            stats.lat_ms.append((time.perf_counter() - task_begin) * 1000.0)
+    finally:
+        if cli is not None:
+            cli.close()
+        with lock:
+            global_stats.merge(stats)
+
+
+def agent_tree_worker(
+    tid: int,
+    host: str,
+    port: int,
+    common_key_names: Sequence[str],
+    assigned_tasks: Sequence[Sequence[AgentBranchPlan]],
+    tasks_per_worker: int,
+    max_retries: int,
+    global_stats: Stats,
+    lock: threading.Lock,
+) -> None:
+    stats = Stats()
+    cli: Optional[SessionClient] = None
+
+    def ensure_client() -> bool:
+        nonlocal cli
+        if cli is not None and cli.sock is not None:
+            return True
+        cli = SessionClient(host, port)
+        try:
+            cli.connect()
+            return True
+        except Exception:
+            stats.conn_fail += 1
+            cli.close()
+            cli = None
+            return False
+
+    try:
+        for task_plans in assigned_tasks:
+            task_begin = time.perf_counter()
             success = False
             retries_used = 0
 
@@ -1098,6 +1677,7 @@ def run_agent_probing_benchmark(
     hot_buckets: int,
     key_prefix: str,
     tree_mode: bool,
+    task_seed: int,
 ) -> RunResult:
     scenario = "agent_probing"
     mode = "tree" if tree_mode else "baseline"
@@ -1127,6 +1707,17 @@ def run_agent_probing_benchmark(
                 preload_elapsed,
             )
         )
+        task_batches = build_agent_task_batches(
+            workers=workers,
+            tasks_per_worker=tasks_per_worker,
+            seed=task_seed,
+            common_key_names=common_key_names,
+            hint_prefix=hint_prefix,
+            hot_buckets=hot_buckets,
+            branches=branches,
+            branch_retouch_keys=branch_retouch_keys,
+        )
+        extra_info.append("[INFO] task_seed={}".format(task_seed))
 
         lock = threading.Lock()
         threads: List[threading.Thread] = []
@@ -1140,14 +1731,326 @@ def run_agent_probing_benchmark(
                     host,
                     port,
                     common_key_names,
-                    hint_prefix,
-                    hot_buckets,
-                    branches,
-                    branch_retouch_keys,
+                    task_batches[tid],
                     tasks_per_worker,
                     max_retries,
                     stats,
                     lock,
+                ),
+            )
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join()
+        elapsed = time.perf_counter() - t0
+        verify = verify_final_values(host, port, hint_key_names, stats.applied_increments, init_val)
+    except Exception as exc:
+        stats.unavailable = True
+        stats.unavailable_reason = str(exc)
+        elapsed = 0.0
+        verify = VerifyResult(
+            expected_total_inc=0,
+            mismatches=[],
+            unreadable=[],
+            unavailable=True,
+            unavailable_reason=str(exc),
+        )
+
+    return RunResult(
+        scenario=scenario,
+        mode=mode,
+        stats=stats,
+        verify=verify,
+        elapsed_sec=elapsed,
+        total_tasks=workers * tasks_per_worker,
+        verify_keys=hint_key_names,
+        extra_info=extra_info,
+    )
+
+
+def run_agent_speculative_benchmark(
+    host: str,
+    port: int,
+    workers: int,
+    tasks_per_worker: int,
+    max_retries: int,
+    branches: int,
+    common_keys: int,
+    branch_retouch_keys: int,
+    hot_buckets: int,
+    key_prefix: str,
+    tree_mode: bool,
+    task_seed: int,
+) -> RunResult:
+    scenario = "agent_speculative"
+    mode = "tree" if tree_mode else "baseline"
+    common_key_names = ["{}_ctx_{}".format(key_prefix, idx) for idx in range(common_keys)]
+    hint_prefix = "{}_hint_".format(key_prefix)
+    hint_key_names = ["{}{}".format(hint_prefix, idx) for idx in range(hot_buckets)]
+    init_val = 0
+    stats = Stats()
+    extra_info = [
+        "[INFO] target={}:{}".format(host, port),
+        "[INFO] scenario={} mode={}".format(scenario, mode),
+        "[INFO] workers={}, tasks/worker={}, max_retries={}".format(workers, tasks_per_worker, max_retries),
+        "[INFO] branches={}, common_keys={}, branch_retouch_keys={}, hot_buckets={}".format(
+            branches,
+            common_keys,
+            branch_retouch_keys,
+            hot_buckets,
+        ),
+        "[INFO] workload=every probe branch writes the real hint key speculatively; TREE keeps loser writes private and refreshes the same winner key after TWINNER",
+    ]
+
+    try:
+        preload_elapsed = preload_keys(host, port, list(common_key_names) + hint_key_names, init_val)
+        extra_info.append(
+            "[INFO] preload done: {} context keys + {} hint buckets, {:.3f}s".format(
+                len(common_key_names),
+                len(hint_key_names),
+                preload_elapsed,
+            )
+        )
+        task_batches = build_agent_task_batches(
+            workers=workers,
+            tasks_per_worker=tasks_per_worker,
+            seed=task_seed,
+            common_key_names=common_key_names,
+            hint_prefix=hint_prefix,
+            hot_buckets=hot_buckets,
+            branches=branches,
+            branch_retouch_keys=branch_retouch_keys,
+        )
+        extra_info.append("[INFO] task_seed={}".format(task_seed))
+
+        lock = threading.Lock()
+        threads: List[threading.Thread] = []
+        t0 = time.perf_counter()
+        target = agent_speculative_tree_worker if tree_mode else agent_speculative_baseline_worker
+        for tid in range(workers):
+            thread = threading.Thread(
+                target=target,
+                args=(
+                    tid,
+                    host,
+                    port,
+                    common_key_names,
+                    task_batches[tid],
+                    tasks_per_worker,
+                    max_retries,
+                    stats,
+                    lock,
+                ),
+            )
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join()
+        elapsed = time.perf_counter() - t0
+        verify = verify_final_values(host, port, hint_key_names, stats.applied_increments, init_val)
+    except Exception as exc:
+        stats.unavailable = True
+        stats.unavailable_reason = str(exc)
+        elapsed = 0.0
+        verify = VerifyResult(
+            expected_total_inc=0,
+            mismatches=[],
+            unreadable=[],
+            unavailable=True,
+            unavailable_reason=str(exc),
+        )
+
+    return RunResult(
+        scenario=scenario,
+        mode=mode,
+        stats=stats,
+        verify=verify,
+        elapsed_sec=elapsed,
+        total_tasks=workers * tasks_per_worker,
+        verify_keys=hint_key_names,
+        extra_info=extra_info,
+    )
+
+
+def run_agent_speculative_shortcert_benchmark(
+    host: str,
+    port: int,
+    workers: int,
+    tasks_per_worker: int,
+    max_retries: int,
+    branches: int,
+    common_keys: int,
+    branch_retouch_keys: int,
+    hot_buckets: int,
+    key_prefix: str,
+    tree_mode: bool,
+    task_seed: int,
+) -> RunResult:
+    scenario = "agent_spec_shortcert"
+    mode = "tree" if tree_mode else "baseline_sc"
+    common_key_names = ["{}_ctx_{}".format(key_prefix, idx) for idx in range(common_keys)]
+    hint_prefix = "{}_hint_".format(key_prefix)
+    hint_key_names = ["{}{}".format(hint_prefix, idx) for idx in range(hot_buckets)]
+    init_val = 0
+    stats = Stats()
+    extra_info = [
+        "[INFO] target={}:{}".format(host, port),
+        "[INFO] scenario={} mode={}".format(scenario, mode),
+        "[INFO] workers={}, tasks/worker={}, max_retries={}".format(workers, tasks_per_worker, max_retries),
+        "[INFO] branches={}, common_keys={}, branch_retouch_keys={}, hot_buckets={}".format(
+            branches,
+            common_keys,
+            branch_retouch_keys,
+            hot_buckets,
+        ),
+        "[INFO] workload=baseline winner final txn replays only truly strict deps; tree keeps winner-aware short refresh path",
+    ]
+
+    try:
+        preload_elapsed = preload_keys(host, port, list(common_key_names) + hint_key_names, init_val)
+        extra_info.append(
+            "[INFO] preload done: {} context keys + {} hint buckets, {:.3f}s".format(
+                len(common_key_names),
+                len(hint_key_names),
+                preload_elapsed,
+            )
+        )
+        task_batches = build_agent_task_batches(
+            workers=workers,
+            tasks_per_worker=tasks_per_worker,
+            seed=task_seed,
+            common_key_names=common_key_names,
+            hint_prefix=hint_prefix,
+            hot_buckets=hot_buckets,
+            branches=branches,
+            branch_retouch_keys=branch_retouch_keys,
+        )
+        extra_info.append("[INFO] task_seed={}".format(task_seed))
+
+        lock = threading.Lock()
+        threads: List[threading.Thread] = []
+        t0 = time.perf_counter()
+        target = agent_speculative_tree_worker if tree_mode else agent_speculative_shortcert_baseline_worker
+        for tid in range(workers):
+            thread = threading.Thread(
+                target=target,
+                args=(
+                    tid,
+                    host,
+                    port,
+                    common_key_names,
+                    task_batches[tid],
+                    tasks_per_worker,
+                    max_retries,
+                    stats,
+                    lock,
+                ),
+            )
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join()
+        elapsed = time.perf_counter() - t0
+        verify = verify_final_values(host, port, hint_key_names, stats.applied_increments, init_val)
+    except Exception as exc:
+        stats.unavailable = True
+        stats.unavailable_reason = str(exc)
+        elapsed = 0.0
+        verify = VerifyResult(
+            expected_total_inc=0,
+            mismatches=[],
+            unreadable=[],
+            unavailable=True,
+            unavailable_reason=str(exc),
+        )
+
+    return RunResult(
+        scenario=scenario,
+        mode=mode,
+        stats=stats,
+        verify=verify,
+        elapsed_sec=elapsed,
+        total_tasks=workers * tasks_per_worker,
+        verify_keys=hint_key_names,
+        extra_info=extra_info,
+    )
+
+
+def run_agent_tree_ablation_benchmark(
+    host: str,
+    port: int,
+    workers: int,
+    tasks_per_worker: int,
+    max_retries: int,
+    branches: int,
+    common_keys: int,
+    branch_retouch_keys: int,
+    hot_buckets: int,
+    key_prefix: str,
+    task_seed: int,
+    strict_common: bool,
+    strict_retouch: bool,
+    mode_label: str,
+) -> RunResult:
+    scenario = "agent_tree_ablation"
+    mode = mode_label
+    common_key_names = ["{}_ctx_{}".format(key_prefix, idx) for idx in range(common_keys)]
+    hint_prefix = "{}_hint_".format(key_prefix)
+    hint_key_names = ["{}{}".format(hint_prefix, idx) for idx in range(hot_buckets)]
+    init_val = 0
+    stats = Stats()
+    extra_info = [
+        "[INFO] target={}:{}".format(host, port),
+        "[INFO] scenario={} mode={}".format(scenario, mode),
+        "[INFO] workers={}, tasks/worker={}, max_retries={}".format(workers, tasks_per_worker, max_retries),
+        "[INFO] branches={}, common_keys={}, branch_retouch_keys={}, hot_buckets={}".format(
+            branches,
+            common_keys,
+            branch_retouch_keys,
+            hot_buckets,
+        ),
+        "[INFO] strict_common={}, strict_retouch={}".format(strict_common, strict_retouch),
+    ]
+
+    try:
+        preload_elapsed = preload_keys(host, port, list(common_key_names) + hint_key_names, init_val)
+        extra_info.append(
+            "[INFO] preload done: {} context keys + {} hint buckets, {:.3f}s".format(
+                len(common_key_names),
+                len(hint_key_names),
+                preload_elapsed,
+            )
+        )
+        task_batches = build_agent_task_batches(
+            workers=workers,
+            tasks_per_worker=tasks_per_worker,
+            seed=task_seed,
+            common_key_names=common_key_names,
+            hint_prefix=hint_prefix,
+            hot_buckets=hot_buckets,
+            branches=branches,
+            branch_retouch_keys=branch_retouch_keys,
+        )
+        extra_info.append("[INFO] task_seed={}".format(task_seed))
+
+        lock = threading.Lock()
+        threads: List[threading.Thread] = []
+        t0 = time.perf_counter()
+        for tid in range(workers):
+            thread = threading.Thread(
+                target=agent_speculative_tree_worker,
+                args=(
+                    tid,
+                    host,
+                    port,
+                    common_key_names,
+                    task_batches[tid],
+                    tasks_per_worker,
+                    max_retries,
+                    stats,
+                    lock,
+                    strict_common,
+                    strict_retouch,
                 ),
             )
             threads.append(thread)
@@ -1196,6 +2099,13 @@ def parse_args() -> argparse.Namespace:
             "agent-baseline",
             "agent-tree",
             "agent-compare",
+            "agent-speculative-baseline",
+            "agent-speculative-tree",
+            "agent-speculative-compare",
+            "agent-spec-shortcert-baseline",
+            "agent-spec-shortcert-tree",
+            "agent-spec-shortcert-compare",
+            "agent-tree-ablation",
             "compare-all",
         ],
         default="compare-all",
@@ -1237,6 +2147,7 @@ def parse_args() -> argparse.Namespace:
         help="agent probing hint bucket count",
     )
     parser.add_argument("--key-prefix", default="treebench", help="key prefix used for benchmark data")
+    parser.add_argument("--task-seed", type=int, default=DEFAULT_TASK_SEED, help="seed for pre-generated agent task instances")
     parser.add_argument("--connect-timeout", type=float, default=CONNECT_TIMEOUT, help="socket connect timeout in seconds")
     parser.add_argument("--socket-timeout", type=float, default=SOCKET_TIMEOUT, help="socket read timeout in seconds")
     parser.add_argument("--debug", action="store_true", help="print raw protocol traffic")
@@ -1297,9 +2208,73 @@ def main() -> None:
             hot_buckets=args.hot_buckets,
             key_prefix="{}_agent_{}".format(args.key_prefix, "tree" if tree_mode else "baseline"),
             tree_mode=tree_mode,
+            task_seed=args.task_seed,
         )
         print_run_result(run)
         results.append(run)
+
+    def agent_speculative_run(tree_mode: bool) -> None:
+        run = run_agent_speculative_benchmark(
+            host=args.host,
+            port=args.port,
+            workers=args.workers,
+            tasks_per_worker=args.tasks_per_worker,
+            max_retries=args.max_retries,
+            branches=args.branches,
+            common_keys=args.common_keys,
+            branch_retouch_keys=args.branch_retouch_keys,
+            hot_buckets=args.hot_buckets,
+            key_prefix="{}_agent_spec_{}".format(args.key_prefix, "tree" if tree_mode else "baseline"),
+            tree_mode=tree_mode,
+            task_seed=args.task_seed,
+        )
+        print_run_result(run)
+        results.append(run)
+
+    def agent_spec_shortcert_run(tree_mode: bool) -> None:
+        run = run_agent_speculative_shortcert_benchmark(
+            host=args.host,
+            port=args.port,
+            workers=args.workers,
+            tasks_per_worker=args.tasks_per_worker,
+            max_retries=args.max_retries,
+            branches=args.branches,
+            common_keys=args.common_keys,
+            branch_retouch_keys=args.branch_retouch_keys,
+            hot_buckets=args.hot_buckets,
+            key_prefix="{}_agent_specsc_{}".format(args.key_prefix, "tree" if tree_mode else "baseline"),
+            tree_mode=tree_mode,
+            task_seed=args.task_seed,
+        )
+        print_run_result(run)
+        results.append(run)
+
+    def agent_tree_ablation_run() -> None:
+        ablations = [
+            ("tree_def", False, False),
+            ("tree_ctxS", True, False),
+            ("tree_rtxS", False, True),
+            ("tree_allS", True, True),
+        ]
+        for mode_label, strict_common, strict_retouch in ablations:
+            run = run_agent_tree_ablation_benchmark(
+                host=args.host,
+                port=args.port,
+                workers=args.workers,
+                tasks_per_worker=args.tasks_per_worker,
+                max_retries=args.max_retries,
+                branches=args.branches,
+                common_keys=args.common_keys,
+                branch_retouch_keys=args.branch_retouch_keys,
+                hot_buckets=args.hot_buckets,
+                key_prefix="{}_tree_ablate_{}".format(args.key_prefix, mode_label),
+                task_seed=args.task_seed,
+                strict_common=strict_common,
+                strict_retouch=strict_retouch,
+                mode_label=mode_label,
+            )
+            print_run_result(run)
+            results.append(run)
 
     if args.mode == "traditional-baseline":
         traditional_run(tree_mode=False)
@@ -1317,11 +2292,35 @@ def main() -> None:
         agent_run(tree_mode=False)
         agent_run(tree_mode=True)
         print_summary_table(results)
+    elif args.mode == "agent-speculative-baseline":
+        agent_speculative_run(tree_mode=False)
+    elif args.mode == "agent-speculative-tree":
+        agent_speculative_run(tree_mode=True)
+    elif args.mode == "agent-speculative-compare":
+        agent_speculative_run(tree_mode=False)
+        agent_speculative_run(tree_mode=True)
+        print_summary_table(results)
+    elif args.mode == "agent-spec-shortcert-baseline":
+        agent_spec_shortcert_run(tree_mode=False)
+    elif args.mode == "agent-spec-shortcert-tree":
+        agent_spec_shortcert_run(tree_mode=True)
+    elif args.mode == "agent-spec-shortcert-compare":
+        agent_spec_shortcert_run(tree_mode=False)
+        agent_spec_shortcert_run(tree_mode=True)
+        print_summary_table(results)
+    elif args.mode == "agent-tree-ablation":
+        agent_tree_ablation_run()
+        print_summary_table(results)
     elif args.mode == "compare-all":
         traditional_run(tree_mode=False)
         traditional_run(tree_mode=True)
         agent_run(tree_mode=False)
         agent_run(tree_mode=True)
+        agent_speculative_run(tree_mode=False)
+        agent_speculative_run(tree_mode=True)
+        agent_spec_shortcert_run(tree_mode=False)
+        agent_spec_shortcert_run(tree_mode=True)
+        agent_tree_ablation_run()
         print_summary_table(results)
 
 

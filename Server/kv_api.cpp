@@ -231,6 +231,16 @@ Rc tree_get(TxnHandle &h, uint32_t branch_id, const std::string &key, std::strin
     return Rc::ERROR;
 }
 
+Rc tree_get_strict(TxnHandle &h, uint32_t branch_id, const std::string &key, std::string &value_out) {
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+    storage::RC rc = ctx->txn->tree_read(branch_id, key, value_out, nullptr, true);
+    if (rc == storage::RCOK) return Rc::OK;
+    if (rc == storage::Abort) return Rc::ABORT;
+    return Rc::ERROR;
+}
+
 Rc tree_put(TxnHandle &h, uint32_t branch_id, const std::string &key, const std::string &value) {
     if (!h.impl) return Rc::ERROR;
     TxnContext* ctx = static_cast<TxnContext*>(h.impl);

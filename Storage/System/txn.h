@@ -72,7 +72,7 @@ namespace storage
 		void 			cleanup(RC rc);
 		RC				tree_begin();
 		RC				tree_create_branch(uint32_t parent_branch_id, uint32_t &branch_id_out);
-		RC				tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table = nullptr);
+		RC				tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table = nullptr, bool force_strict = false);
 		RC				tree_write(uint32_t branch_id, const std::string &key, const std::string &value, table_t * table = nullptr);
 		RC				tree_select_winner(uint32_t branch_id);
 		RC				tree_commit();
