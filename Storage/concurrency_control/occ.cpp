@@ -6,6 +6,8 @@
 #include "../System/manager.h"
 #include "../System/mem_alloc.h"
 
+#include <algorithm>
+
 namespace storage
 {
 	set_ent::set_ent() {
@@ -26,43 +28,67 @@ namespace storage
 		pthread_mutex_init(&latch, NULL);
 	}
 
-	RC OptCC::validate(txn_man * txn) {
-		RC rc = RCOK;
-		for (int i = txn->row_cnt - 1; i > 0; i--) {
-			for (int j = 0; j < i; j ++) {
-				int tabcmp = strcmp(txn->accesses[j]->orig_row->get_table_name(),
-				txn->accesses[j+1]->orig_row->get_table_name());
-				if (tabcmp > 0 || (tabcmp == 0 && txn->accesses[j]->orig_row->get_primary_key() > txn->accesses[j+1]->orig_row->get_primary_key())) {
-					Access * tmp = txn->accesses[j];
-					txn->accesses[j] = txn->accesses[j+1];
-					txn->accesses[j+1] = tmp;
-				}
+	void OptCC::sort_accesses_for_validation(std::vector<row_t *> &rows) {
+		std::sort(rows.begin(), rows.end(), [](row_t * lhs, row_t * rhs) {
+			int tabcmp = strcmp(lhs->get_table_name(), rhs->get_table_name());
+			if (tabcmp != 0) {
+				return tabcmp < 0;
 			}
+			if (lhs->get_primary_key() != rhs->get_primary_key()) {
+				return lhs->get_primary_key() < rhs->get_primary_key();
+			}
+			return lhs < rhs;
+		});
+		rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+	}
+
+	RC OptCC::validate_rows_with_latch(const std::vector<row_t *> &rows, uint64_t start_ts, std::vector<row_t *> &latched_rows) {
+		latched_rows.clear();
+		if (rows.empty()) {
+			return RCOK;
 		}
 
-		// lock all rows in the readset and writeset.
-		// Validate each access
-		bool ok = true;
-		txn->lock_cnt = 0;
-		for (int i = 0; i < txn->row_cnt && ok; i++) {
-			txn->lock_cnt ++;
-			txn->accesses[i]->orig_row->manager->latch();
-			ok = txn->accesses[i]->orig_row->manager->validate( txn->start_ts );
+		std::vector<row_t *> ordered = rows;
+		sort_accesses_for_validation(ordered);
+		for (row_t * row : ordered) {
+			row->manager->latch();
+			latched_rows.push_back(row);
+			if (!row->manager->validate(start_ts)) {
+				release_latched_rows(latched_rows);
+				return Abort;
+			}
 		}
-		if (ok) {
+		return RCOK;
+	}
+
+	void OptCC::release_latched_rows(std::vector<row_t *> &latched_rows) {
+		for (auto it = latched_rows.rbegin(); it != latched_rows.rend(); ++it) {
+			(*it)->manager->release();
+		}
+		latched_rows.clear();
+	}
+
+	RC OptCC::validate(txn_man * txn) {
+		RC rc = RCOK;
+		std::vector<row_t *> rows;
+		rows.reserve(txn->row_cnt);
+		for (int i = 0; i < txn->row_cnt; i++) {
+			rows.push_back(txn->accesses[i]->orig_row);
+		}
+
+		std::vector<row_t *> latched_rows;
+		rc = validate_rows_with_latch(rows, txn->start_ts, latched_rows);
+		txn->lock_cnt = latched_rows.size();
+		if (rc == RCOK) {
 			// Validation passed.
 			// advance the global timestamp and get the end_ts
 			txn->end_ts = glob_manager->get_ts( txn->get_thd_id() );
 			// write to each row and update wts
 			txn->cleanup(RCOK);
-			rc = RCOK;
 		} else {
 			txn->cleanup(Abort);
-			rc = Abort;
 		}
-
-		for (int i = 0; i < txn->lock_cnt; i++)
-			txn->accesses[i]->orig_row->manager->release();
+		release_latched_rows(latched_rows);
 
 		return rc;
 	}

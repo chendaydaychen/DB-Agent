@@ -4,12 +4,29 @@
 #include "mem_alloc.h"
 #include "index_hash.h"
 #include "thread.h"
+#include <filesystem>
 namespace storage
 {
+	namespace {
+
+	std::string resolve_schema_path() {
+		const char * candidates[] = {
+			"../Storage/test/data_schema.txt",
+			"Storage/test/data_schema.txt",
+		};
+		for (const char * candidate : candidates) {
+			if (candidate != nullptr && std::filesystem::exists(candidate)) {
+				return candidate;
+			}
+		}
+		return candidates[0];
+	}
+
+	} // namespace
+
 	RC TestWorkload::init() {
 		workload::init();
-		string path;
-		path = "../Storage/test/data_schema.txt";
+		string path = resolve_schema_path();
 		init_schema(path.c_str() );
 
 		if (the_table == nullptr || the_index == nullptr) assert(false);

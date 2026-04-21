@@ -465,6 +465,30 @@ Storage/System/thread.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/rundb.dir/build.make CMakeFiles/rundb.dir/Storage/System/thread.cpp.s
 .PHONY : Storage/System/thread.cpp.s
 
+Storage/System/tree_txn.o: Storage/System/tree_txn.cpp.o
+.PHONY : Storage/System/tree_txn.o
+
+# target to build an object file
+Storage/System/tree_txn.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/rundb.dir/build.make CMakeFiles/rundb.dir/Storage/System/tree_txn.cpp.o
+.PHONY : Storage/System/tree_txn.cpp.o
+
+Storage/System/tree_txn.i: Storage/System/tree_txn.cpp.i
+.PHONY : Storage/System/tree_txn.i
+
+# target to preprocess a source file
+Storage/System/tree_txn.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/rundb.dir/build.make CMakeFiles/rundb.dir/Storage/System/tree_txn.cpp.i
+.PHONY : Storage/System/tree_txn.cpp.i
+
+Storage/System/tree_txn.s: Storage/System/tree_txn.cpp.s
+.PHONY : Storage/System/tree_txn.s
+
+# target to generate assembly for a file
+Storage/System/tree_txn.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/rundb.dir/build.make CMakeFiles/rundb.dir/Storage/System/tree_txn.cpp.s
+.PHONY : Storage/System/tree_txn.cpp.s
+
 Storage/System/txn.o: Storage/System/txn.cpp.o
 .PHONY : Storage/System/txn.o
 
@@ -684,6 +708,9 @@ help:
 	@echo "... Storage/System/thread.o"
 	@echo "... Storage/System/thread.i"
 	@echo "... Storage/System/thread.s"
+	@echo "... Storage/System/tree_txn.o"
+	@echo "... Storage/System/tree_txn.i"
+	@echo "... Storage/System/tree_txn.s"
 	@echo "... Storage/System/txn.o"
 	@echo "... Storage/System/txn.i"
 	@echo "... Storage/System/txn.s"

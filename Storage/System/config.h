@@ -139,7 +139,12 @@ extern TPCCTxnType 					g_tpcc_txn_type;
 #define TEST_ALL					true
 enum TestCases {
     READ_WRITE,
-    CONFLICT
+    CONFLICT,
+    TREE_WINNER_OVERRIDE,
+    TREE_SIBLING_ISOLATION,
+    TREE_CONFLICT_EXISTING,
+    TREE_CONFLICT_ABSENT_INSERT,
+    TREE_ABORT_CLEANUP
 };
 extern TestCases					g_test_case;
 
@@ -189,4 +194,3 @@ extern TestCases					g_test_case;
 #define TS_CLOCK					4
 
 #endif //CONFIG_H
-

@@ -48,6 +48,10 @@ namespace storage
 		RC	 		index_read(idx_key_t key, itemid_t * &item, int part_id=-1);
 		RC	 		index_read(idx_key_t key, itemid_t * &item,
 								int part_id=-1, int thd_id=0);
+		BucketHeader * locate_bucket(idx_key_t key, int part_id = 0);
+		void latch_bucket(BucketHeader * bucket);
+		void unlatch_bucket(BucketHeader * bucket);
+		bool bucket_contains_exact_key(BucketHeader * bucket, idx_key_t key, const std::string &key_str, const char * tname);
 	private:
 		void get_latch(BucketHeader * bucket);
 		void release_latch(BucketHeader * bucket);

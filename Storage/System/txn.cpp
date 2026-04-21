@@ -3,11 +3,16 @@
 //
 
 #include "txn.h"
+#include "tree_txn.h"
+
+#include <algorithm>
 #include <cstring>
 #include <cassert>
+#include <set>
 
 #include "DataFormat/row.h"
 #include "thread.h"
+#include "manager.h"
 #include "mem_alloc.h"
 #include "concurrency_control/occ.h"
 #include "DataFormat/catalog.h"
@@ -15,6 +20,187 @@
 
 namespace storage
 {
+
+namespace {
+
+struct PendingInsert {
+	row_t * row {nullptr};
+	itemid_t * item {nullptr};
+	const StagedWrite * write {nullptr};
+};
+
+INDEX * get_data_index(txn_man * txn) {
+	return txn->h_wl->indexes["Data_INDEX"];
+}
+
+table_t * get_data_table(txn_man * txn) {
+	return txn->h_wl->tables["Data_TABLE"];
+}
+
+bool branch_is_writable(const BranchState * branch) {
+	return branch != nullptr
+		&& (branch->status == TreeBranchStatus::ACTIVE || branch->status == TreeBranchStatus::WINNER);
+}
+
+void free_snapshot_row(row_t * row) {
+	if (row == nullptr) {
+		return;
+	}
+	row->free_row();
+	mem_allocator.free(row, sizeof(row_t));
+}
+
+row_t * find_visible_read_row(const TreeTxnState * state, uint32_t branch_id, uint64_t key_hash, const std::string & key) {
+	const BranchState * branch = get_branch_state(state, branch_id);
+	while (branch != nullptr) {
+		for (const auto & dep : branch->normal_reads) {
+			if (dep.orig_row == nullptr || dep.primary_key != key_hash) {
+				continue;
+			}
+			char * existing_key = dep.orig_row->get_value(0);
+			if (existing_key != nullptr && key == existing_key) {
+				return dep.orig_row;
+			}
+		}
+		if (branch->branch_id == branch->parent_branch_id) {
+			break;
+		}
+		branch = get_branch_state(state, branch->parent_branch_id);
+	}
+	return nullptr;
+}
+
+void add_normal_dep(BranchState & branch, row_t * row) {
+	for (const auto & dep : branch.normal_reads) {
+		if (dep.orig_row == row) {
+			return;
+		}
+	}
+	NormalReadDep dep;
+	dep.orig_row = row;
+	dep.table_name = row->get_table_name();
+	dep.primary_key = row->get_primary_key();
+	branch.normal_reads.push_back(dep);
+}
+
+void add_boundary_dep(BranchState & branch, uint64_t key_hash, const std::string & key) {
+	for (const auto & dep : branch.boundary_reads) {
+		if (dep.key_hash == key_hash && dep.key_str == key) {
+			return;
+		}
+	}
+	BoundaryReadDep dep;
+	dep.key_hash = key_hash;
+	dep.key_str = key;
+	dep.expected_absent = true;
+	branch.boundary_reads.push_back(dep);
+}
+
+RC load_committed_row(txn_man * txn, const std::string & key, row_t *& row_out, std::string * value_out) {
+	row_out = nullptr;
+	INDEX * the_index = get_data_index(txn);
+	if (the_index == nullptr) {
+		return ERROR;
+	}
+
+	itemid_t * item = txn->index_read(the_index, txn_man::hash_key(key), 0);
+	if (item == nullptr) {
+		return ERROR;
+	}
+
+	row_t * row = static_cast<row_t *>(item->location);
+	if (row == nullptr) {
+		return Abort;
+	}
+
+	char * read_key = row->get_value(0);
+	if (!read_key || strcmp(read_key, key.c_str()) != 0) {
+		return Abort;
+	}
+
+	if (value_out != nullptr) {
+		char * read_val = row->get_value(1);
+		*value_out = read_val ? std::string(read_val) : "";
+	}
+	row_out = row;
+	return RCOK;
+}
+
+RC load_committed_snapshot(txn_man * txn, const std::string & key, row_t *& row_out, std::string * value_out) {
+	row_out = nullptr;
+	INDEX * the_index = get_data_index(txn);
+	if (the_index == nullptr) {
+		return ERROR;
+	}
+
+	itemid_t * item = txn->index_read(the_index, txn_man::hash_key(key), 0);
+	if (item == nullptr) {
+		return ERROR;
+	}
+
+	row_t * row = static_cast<row_t *>(item->location);
+	if (row == nullptr) {
+		return Abort;
+	}
+
+	row_t * snapshot = (row_t *) mem_allocator.alloc(sizeof(row_t), row->get_part_id());
+	snapshot->init(row->get_table(), row->get_part_id(), row->get_row_id());
+	row->manager->read_committed(snapshot);
+
+	char * read_key = snapshot->get_value(0);
+	if (!read_key || strcmp(read_key, key.c_str()) != 0) {
+		free_snapshot_row(snapshot);
+		return Abort;
+	}
+
+	if (value_out != nullptr) {
+		char * read_val = snapshot->get_value(1);
+		*value_out = read_val ? std::string(read_val) : "";
+	}
+
+	free_snapshot_row(snapshot);
+	row_out = row;
+	return RCOK;
+}
+
+row_t * make_row_copy(row_t * orig_row, const std::string & key, const std::string & value) {
+	if (orig_row == nullptr) {
+		return nullptr;
+	}
+	row_t * temp_row = (row_t *) mem_allocator.alloc(sizeof(row_t), orig_row->get_part_id());
+	temp_row->init(orig_row->get_table(), orig_row->get_part_id(), orig_row->get_row_id());
+	temp_row->copy(orig_row);
+
+	char key_buf[128] = {0};
+	char val_buf[1024] = {0};
+	strncpy(key_buf, key.c_str(), sizeof(key_buf) - 1);
+	strncpy(val_buf, value.c_str(), sizeof(val_buf) - 1);
+	temp_row->set_value(0, key_buf);
+	temp_row->set_value(1, val_buf);
+	return temp_row;
+}
+
+void free_temp_row(row_t * row) {
+	if (row == nullptr) {
+		return;
+	}
+	row->free_row();
+	mem_allocator.free(row, sizeof(row_t));
+}
+
+void free_pending_insert(PendingInsert & pending) {
+	if (pending.row != nullptr) {
+		pending.row->free_row();
+		mem_allocator.free(pending.row, sizeof(row_t));
+		pending.row = nullptr;
+	}
+	if (pending.item != nullptr) {
+		mem_allocator.free(pending.item, sizeof(itemid_t));
+		pending.item = nullptr;
+	}
+}
+
+} // namespace
 
 std::hash<std::string> txn_man::hasher;
 
@@ -34,6 +220,7 @@ void txn_man::init(thread_t * h_thd, workload * h_wl, uint64_t thd_id) {
 
 	num_accesses_alloc = 0;
 	record_pos.clear();
+	tree_state = nullptr;
 }
 
 void txn_man::set_txn_id(txnid_t txn_id) {
@@ -204,6 +391,7 @@ void txn_man::release() {
 	for (int i = 0; i < num_accesses_alloc; i++)
 		mem_allocator.free(accesses[i], 0);
 	mem_allocator.free(accesses, 0);
+	reset_tree_state();
 }
 
 void txn_man::cleanup(RC rc) {
@@ -229,6 +417,371 @@ void txn_man::cleanup(RC rc) {
 	wr_cnt = 0;
 	insert_cnt = 0;
 	record_pos.clear();
+}
+
+void txn_man::reset_tree_state() {
+	if (tree_state != nullptr) {
+		delete tree_state;
+		tree_state = nullptr;
+	}
+}
+
+RC txn_man::tree_begin() {
+	reset_tree_state();
+	tree_state = new TreeTxnState();
+	tree_state->active = true;
+	tree_state->root_branch_id = 0;
+	tree_state->next_branch_id = 1;
+	tree_state->winner_branch_id = UINT32_MAX;
+
+	BranchState root;
+	root.branch_id = 0;
+	root.parent_branch_id = 0;
+	root.status = TreeBranchStatus::ACTIVE;
+	tree_state->branches.emplace(root.branch_id, root);
+
+	start_ts = glob_manager->get_ts(get_thd_id());
+	return RCOK;
+}
+
+RC txn_man::tree_create_branch(uint32_t parent_branch_id, uint32_t &branch_id_out) {
+	branch_id_out = UINT32_MAX;
+	if (tree_state == nullptr || !tree_state->active) {
+		return ERROR;
+	}
+	if (tree_state->winner_branch_id != UINT32_MAX) {
+		return ERROR;
+	}
+	if (parent_branch_id != tree_state->root_branch_id) {
+		return ERROR;
+	}
+
+	BranchState * parent = get_branch_state(tree_state, parent_branch_id);
+	if (!branch_is_writable(parent)) {
+		return ERROR;
+	}
+
+	BranchState child;
+	child.branch_id = tree_state->next_branch_id++;
+	child.parent_branch_id = parent_branch_id;
+	child.status = TreeBranchStatus::ACTIVE;
+	tree_state->branches.emplace(child.branch_id, child);
+	branch_id_out = child.branch_id;
+	return RCOK;
+}
+
+RC txn_man::tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table) {
+	(void)table;
+	value_out.clear();
+	if (tree_state == nullptr || !tree_state->active) {
+		return ERROR;
+	}
+
+	BranchState * branch = get_branch_state(tree_state, branch_id);
+	if (!branch_is_writable(branch)) {
+		return ERROR;
+	}
+
+	const StagedWrite * visible = find_visible_write(tree_state, branch_id, key);
+	if (visible != nullptr) {
+		value_out = visible->value_str;
+		return RCOK;
+	}
+
+	row_t * row = nullptr;
+	std::string committed_value;
+	RC rc = load_committed_snapshot(this, key, row, &committed_value);
+	if (rc == RCOK) {
+		add_normal_dep(*branch, row);
+		value_out = committed_value;
+		return RCOK;
+	}
+	if (rc == ERROR) {
+		add_boundary_dep(*branch, hash_key(key), key);
+		value_out.clear();
+		return RCOK;
+	}
+	return rc;
+}
+
+RC txn_man::tree_write(uint32_t branch_id, const std::string &key, const std::string &value, table_t * table) {
+	(void)table;
+	if (tree_state == nullptr || !tree_state->active) {
+		return ERROR;
+	}
+
+	BranchState * branch = get_branch_state(tree_state, branch_id);
+	if (!branch_is_writable(branch)) {
+		return ERROR;
+	}
+
+	uint64_t key_hash = hash_key(key);
+	const StagedWrite * visible = find_visible_write(tree_state, branch_id, key);
+	if (visible != nullptr) {
+		StagedWrite staged = *visible;
+		staged.value_str = value;
+		branch->staged_writes[key] = staged;
+		return RCOK;
+	}
+
+	row_t * cached_row = find_visible_read_row(tree_state, branch_id, key_hash, key);
+	if (cached_row != nullptr) {
+		StagedWrite staged;
+		staged.kind = StagedWriteKind::UPDATE_EXISTING;
+		staged.key_str = key;
+		staged.value_str = value;
+		staged.key_hash = key_hash;
+		staged.orig_row = cached_row;
+		branch->staged_writes[key] = staged;
+		return RCOK;
+	}
+
+	row_t * row = nullptr;
+	RC rc = load_committed_row(this, key, row, nullptr);
+	if (rc == RCOK) {
+		StagedWrite staged;
+		staged.kind = StagedWriteKind::UPDATE_EXISTING;
+		staged.key_str = key;
+		staged.value_str = value;
+		staged.key_hash = key_hash;
+		staged.orig_row = row;
+		branch->staged_writes[key] = staged;
+		return RCOK;
+	}
+	if (rc == ERROR) {
+		add_boundary_dep(*branch, key_hash, key);
+		StagedWrite staged;
+		staged.kind = StagedWriteKind::INSERT_ABSENT;
+		staged.key_str = key;
+		staged.value_str = value;
+		staged.key_hash = key_hash;
+		staged.orig_row = nullptr;
+		branch->staged_writes[key] = staged;
+		return RCOK;
+	}
+	return rc;
+}
+
+RC txn_man::tree_select_winner(uint32_t branch_id) {
+	if (tree_state == nullptr || !tree_state->active) {
+		return ERROR;
+	}
+	BranchState * branch = get_branch_state(tree_state, branch_id);
+	if (!branch_is_writable(branch)) {
+		return ERROR;
+	}
+
+	if (tree_state->winner_branch_id != UINT32_MAX) {
+		BranchState * old_winner = get_branch_state(tree_state, tree_state->winner_branch_id);
+		if (old_winner != nullptr && old_winner->status == TreeBranchStatus::WINNER) {
+			old_winner->status = TreeBranchStatus::ACTIVE;
+		}
+	}
+
+	tree_state->winner_branch_id = branch_id;
+	branch->status = TreeBranchStatus::WINNER;
+	for (auto & entry : tree_state->branches) {
+		BranchState & candidate = entry.second;
+		if (candidate.branch_id == tree_state->root_branch_id || candidate.branch_id == branch_id) {
+			continue;
+		}
+		candidate.status = TreeBranchStatus::DROPPED;
+		candidate.staged_writes.clear();
+		candidate.normal_reads.clear();
+		candidate.boundary_reads.clear();
+	}
+	return RCOK;
+}
+
+RC txn_man::tree_commit() {
+	if (tree_state == nullptr || !tree_state->active || tree_state->winner_branch_id == UINT32_MAX) {
+		return ERROR;
+	}
+
+	TreeCommitPlan plan;
+	if (!build_tree_commit_plan(tree_state, plan)) {
+		reset_tree_state();
+		return ERROR;
+	}
+
+	auto * the_index = dynamic_cast<IndexHash *>(get_data_index(this));
+	table_t * the_table = get_data_table(this);
+	if (the_index == nullptr || the_table == nullptr) {
+		reset_tree_state();
+		return ERROR;
+	}
+
+	std::vector<row_t *> validate_rows;
+	for (const auto & dep : plan.normal_reads) {
+		if (dep.orig_row != nullptr) {
+			validate_rows.push_back(dep.orig_row);
+		}
+	}
+	for (const auto & write : plan.final_writes) {
+		if (write.kind == StagedWriteKind::UPDATE_EXISTING && write.orig_row != nullptr) {
+			validate_rows.push_back(write.orig_row);
+		}
+	}
+
+	std::vector<row_t *> latched_rows;
+	RC rc = occ_man.validate_rows_with_latch(validate_rows, start_ts, latched_rows);
+	if (rc != RCOK) {
+		reset_tree_state();
+		return Abort;
+	}
+
+	std::vector<BucketHeader *> buckets_to_lock;
+	for (const auto & dep : plan.boundary_reads) {
+		BucketHeader * bucket = the_index->locate_bucket(dep.key_hash, 0);
+		if (bucket == nullptr) {
+			rc = ERROR;
+			break;
+		}
+		buckets_to_lock.push_back(bucket);
+	}
+	for (const auto & write : plan.final_writes) {
+		if (write.kind == StagedWriteKind::INSERT_ABSENT) {
+			BucketHeader * bucket = the_index->locate_bucket(write.key_hash, 0);
+			if (bucket == nullptr) {
+				rc = ERROR;
+				break;
+			}
+			buckets_to_lock.push_back(bucket);
+		}
+	}
+
+	std::sort(buckets_to_lock.begin(), buckets_to_lock.end());
+	buckets_to_lock.erase(std::unique(buckets_to_lock.begin(), buckets_to_lock.end()), buckets_to_lock.end());
+	for (BucketHeader * bucket : buckets_to_lock) {
+		the_index->latch_bucket(bucket);
+	}
+
+	if (rc == RCOK) {
+		for (const auto & dep : plan.boundary_reads) {
+			BucketHeader * bucket = the_index->locate_bucket(dep.key_hash, 0);
+			if (bucket == nullptr) {
+				rc = ERROR;
+				break;
+			}
+			if (dep.expected_absent &&
+				the_index->bucket_contains_exact_key(bucket, dep.key_hash, dep.key_str, the_table->get_table_name())) {
+				rc = Abort;
+				break;
+			}
+		}
+	}
+
+	if (rc == RCOK) {
+		for (const auto & write : plan.final_writes) {
+			if (write.kind != StagedWriteKind::INSERT_ABSENT) {
+				continue;
+			}
+			BucketHeader * bucket = the_index->locate_bucket(write.key_hash, 0);
+			if (bucket == nullptr) {
+				rc = ERROR;
+				break;
+			}
+			if (the_index->bucket_contains_exact_key(bucket, write.key_hash, write.key_str, the_table->get_table_name())) {
+				rc = Abort;
+				break;
+			}
+		}
+	}
+
+	std::vector<PendingInsert> pending_inserts;
+	if (rc == RCOK) {
+		end_ts = glob_manager->get_ts(get_thd_id());
+		for (const auto & write : plan.final_writes) {
+			if (write.kind != StagedWriteKind::INSERT_ABSENT) {
+				continue;
+			}
+
+			PendingInsert pending;
+			pending.write = &write;
+
+			uint64_t row_id = 0;
+			rc = the_table->get_new_row(pending.row, 0, row_id);
+			if (rc != RCOK || pending.row == nullptr) {
+				rc = Abort;
+				free_pending_insert(pending);
+				break;
+			}
+
+			char key_buf[128] = {0};
+			char val_buf[1024] = {0};
+			strncpy(key_buf, write.key_str.c_str(), sizeof(key_buf) - 1);
+			strncpy(val_buf, write.value_str.c_str(), sizeof(val_buf) - 1);
+			pending.row->set_primary_key(write.key_hash);
+			pending.row->set_value(0, key_buf);
+			pending.row->set_value(1, val_buf);
+			pending.row->manager->write(pending.row, end_ts);
+
+			pending.item = (itemid_t *) mem_allocator.alloc(sizeof(itemid_t), 0);
+			if (pending.item == nullptr) {
+				rc = Abort;
+				free_pending_insert(pending);
+				break;
+			}
+			pending.item->type = DT_row;
+			pending.item->location = pending.row;
+			pending.item->next = nullptr;
+			pending.item->valid = true;
+			pending_inserts.push_back(pending);
+		}
+	}
+
+	if (rc == RCOK) {
+		for (const auto & write : plan.final_writes) {
+			if (write.kind != StagedWriteKind::UPDATE_EXISTING) {
+				continue;
+			}
+			row_t * temp_row = make_row_copy(write.orig_row, write.key_str, write.value_str);
+			if (temp_row == nullptr) {
+				rc = Abort;
+				break;
+			}
+			write.orig_row->manager->write(temp_row, end_ts);
+			free_temp_row(temp_row);
+		}
+	}
+
+	if (rc == RCOK) {
+		for (const auto & pending : pending_inserts) {
+			rc = the_index->index_insert(pending.write->key_hash, pending.item, 0);
+			if (rc != RCOK) {
+				break;
+			}
+		}
+	}
+
+	for (BucketHeader * bucket : buckets_to_lock) {
+		the_index->unlatch_bucket(bucket);
+	}
+	occ_man.release_latched_rows(latched_rows);
+
+	if (rc != RCOK) {
+		for (auto & pending : pending_inserts) {
+			free_pending_insert(pending);
+		}
+		reset_tree_state();
+		return rc == ERROR ? ERROR : Abort;
+	}
+
+	for (auto & pending : pending_inserts) {
+		pending.row = nullptr;
+		pending.item = nullptr;
+	}
+
+	reset_tree_state();
+	return RCOK;
+}
+
+RC txn_man::tree_abort() {
+	if (tree_state == nullptr || !tree_state->active) {
+		return ERROR;
+	}
+	reset_tree_state();
+	return RCOK;
 }
 
 } // namespace storage

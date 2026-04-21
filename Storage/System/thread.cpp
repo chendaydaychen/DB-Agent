@@ -196,6 +196,17 @@ namespace storage
 				return FINISH;
 			else
 				return rc;
+		} else if (g_test_case == TREE_WINNER_OVERRIDE
+			|| g_test_case == TREE_SIBLING_ISOLATION
+			|| g_test_case == TREE_CONFLICT_EXISTING
+			|| g_test_case == TREE_CONFLICT_ABSENT_INSERT
+			|| g_test_case == TREE_ABORT_CLEANUP) {
+			rc = ((TestTxnMan *)txn)->run_txn(g_test_case, 0);
+			if (rc == RCOK) {
+				printf("TREE TEST PASSED\n");
+				return FINISH;
+			}
+			return rc;
 		}
 		assert(false);
 		return RCOK;

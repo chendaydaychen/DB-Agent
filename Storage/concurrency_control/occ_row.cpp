@@ -35,6 +35,13 @@ namespace storage
 		return rc;
 	}
 
+	void Row_occ::read_committed(row_t * data) {
+		assert(data != nullptr);
+		pthread_mutex_lock(_latch);
+		data->copy(_row);
+		pthread_mutex_unlock(_latch);
+	}
+
 	void Row_occ::latch() {
 		pthread_mutex_lock( _latch );
 	}

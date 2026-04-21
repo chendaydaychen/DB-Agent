@@ -27,6 +27,8 @@ file(REMOVE_RECURSE
   "CMakeFiles/rundb.dir/Storage/System/stats.cpp.o.d"
   "CMakeFiles/rundb.dir/Storage/System/thread.cpp.o"
   "CMakeFiles/rundb.dir/Storage/System/thread.cpp.o.d"
+  "CMakeFiles/rundb.dir/Storage/System/tree_txn.cpp.o"
+  "CMakeFiles/rundb.dir/Storage/System/tree_txn.cpp.o.d"
   "CMakeFiles/rundb.dir/Storage/System/txn.cpp.o"
   "CMakeFiles/rundb.dir/Storage/System/txn.cpp.o.d"
   "CMakeFiles/rundb.dir/Storage/concurrency_control/occ.cpp.o"

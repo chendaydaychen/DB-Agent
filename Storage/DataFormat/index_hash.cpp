@@ -1,6 +1,7 @@
 #include "global.h"
 #include "index_hash.h"
 #include "mem_alloc.h"
+#include "row.h"
 #include "table.h"
 namespace storage
 {
@@ -19,7 +20,7 @@ namespace storage
 	RC
 	IndexHash::init(table_t * table) {
 		int _part_cnt = 1;
-		uint64_t _bucket_cnt = 1;
+		uint64_t _bucket_cnt = BUCKET_CNT;
 		init(_bucket_cnt, _part_cnt);
 		assert(table != nullptr);
 		this->table = table;
@@ -91,6 +92,44 @@ namespace storage
 		// 3. release the latch
 		//	release_latch(cur_bkt);
 		return rc;
+	}
+
+	BucketHeader * IndexHash::locate_bucket(idx_key_t key, int part_id) {
+		uint64_t bkt_idx = hash(key);
+		assert(bkt_idx < _bucket_cnt_per_part);
+		return &_buckets[part_id][bkt_idx];
+	}
+
+	void IndexHash::latch_bucket(BucketHeader * bucket) {
+		get_latch(bucket);
+	}
+
+	void IndexHash::unlatch_bucket(BucketHeader * bucket) {
+		release_latch(bucket);
+	}
+
+	bool IndexHash::bucket_contains_exact_key(BucketHeader * bucket, idx_key_t key, const std::string &key_str, const char * tname) {
+		(void)tname;
+		if (bucket == nullptr) {
+			return false;
+		}
+
+		for (BucketNode * node = bucket->first_node; node != NULL; node = node->next) {
+			if (node->key != key) {
+				continue;
+			}
+			for (itemid_t * item = node->items; item != NULL; item = item->next) {
+				auto * row = static_cast<row_t *>(item->location);
+				if (row == nullptr) {
+					continue;
+				}
+				char * existing_key = row->get_value(0);
+				if (existing_key != nullptr && key_str == existing_key) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/************** BucketHeader Operations ******************/

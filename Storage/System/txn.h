@@ -18,6 +18,7 @@ namespace storage
 	class row_t;
 	class base_query;
 	class INDEX;
+	struct TreeTxnState;
 
 
 	// each thread has a txn_man.
@@ -47,6 +48,7 @@ namespace storage
 	{
 	public:
 		virtual void init(thread_t * h_thd, workload * h_wl, uint64_t part_id);
+		virtual size_t alloc_size() const { return sizeof(txn_man); }
 		void release();
 		thread_t * h_thd;
 		workload * h_wl;
@@ -68,6 +70,13 @@ namespace storage
 		RC 				finish(RC rc);
 		void			applywrite();
 		void 			cleanup(RC rc);
+		RC				tree_begin();
+		RC				tree_create_branch(uint32_t parent_branch_id, uint32_t &branch_id_out);
+		RC				tree_read(uint32_t branch_id, const std::string &key, std::string &value_out, table_t * table = nullptr);
+		RC				tree_write(uint32_t branch_id, const std::string &key, const std::string &value, table_t * table = nullptr);
+		RC				tree_select_winner(uint32_t branch_id);
+		RC				tree_commit();
+		RC				tree_abort();
 
 		// For OCC
 		uint64_t 		start_ts;
@@ -103,8 +112,10 @@ namespace storage
 		ts_t 			timestamp;
 
 		bool _write_copy_ptr;
+		TreeTxnState *tree_state;
 
 		static std::hash<std::string> hasher;
+		void reset_tree_state();
 
 	};
 }

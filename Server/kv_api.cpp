@@ -4,6 +4,7 @@
 
 #include "kv_api.h"
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -38,7 +39,40 @@ uint64_t hash_key(const std::string& key) {
 struct TxnContext {
     storage::txn_man* txn;
     storage::thread_t* thd;
+    bool tree_mode {false};
 };
+
+namespace {
+
+std::string resolve_existing_path(std::initializer_list<const char *> candidates) {
+    for (const char * candidate : candidates) {
+        if (candidate == nullptr) {
+            continue;
+        }
+        std::filesystem::path path(candidate);
+        if (std::filesystem::exists(path)) {
+            return path.string();
+        }
+    }
+    return {};
+}
+
+void destroy_txn_handle(TxnHandle &h) {
+    if (!h.impl) {
+        return;
+    }
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (ctx->txn != nullptr) {
+        ctx->txn->release();
+        storage::mem_allocator.free(ctx->txn, ctx->txn->alloc_size());
+        ctx->txn = nullptr;
+    }
+    delete ctx->thd;
+    delete ctx;
+    h.impl = nullptr;
+}
+
+} // namespace
 
 bool init_engine() {
     std::cout << "[Engine] Initializing KV Engine..." << std::endl;
@@ -57,7 +91,11 @@ bool init_engine() {
         return false;
     }
 
-    std::ifstream infile(DATA_FILE);
+    std::string data_path = resolve_existing_path({
+        DATA_FILE.c_str(),
+        "Storage/test/data.txt",
+    });
+    std::ifstream infile(data_path);
     if (!infile.is_open()) {
         std::cout << "[Engine] No existing data file found. Starting fresh." << std::endl;
         return true;
@@ -121,6 +159,7 @@ Rc begin_txn(TxnHandle &h) {
     TxnContext* ctx = new TxnContext();
     ctx->thd = new storage::thread_t();
     ctx->thd->init(0, g_wl);
+    ctx->tree_mode = false;
 
     g_wl->get_txn_man(ctx->txn, ctx->thd);
     ctx->txn->start_ts = storage::glob_manager->get_ts(ctx->txn->get_thd_id());
@@ -130,9 +169,29 @@ Rc begin_txn(TxnHandle &h) {
     return Rc::OK;
 }
 
+Rc begin_tree_txn(TxnHandle &h) {
+    TxnContext* ctx = new TxnContext();
+    ctx->thd = new storage::thread_t();
+    ctx->thd->init(0, g_wl);
+    ctx->tree_mode = true;
+
+    g_wl->get_txn_man(ctx->txn, ctx->thd);
+    storage::RC rc = ctx->txn->tree_begin();
+    if (rc != storage::RCOK) {
+        delete ctx->thd;
+        delete ctx;
+        return Rc::ERROR;
+    }
+
+    h.id = g_txn_id.fetch_add(1);
+    h.impl = ctx;
+    return Rc::OK;
+}
+
 Rc get(TxnHandle &h, const std::string &key, std::string &value_out) {
     if (!h.impl) return Rc::ERROR;
     TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (ctx->tree_mode) return Rc::ERROR;
     if (ctx->txn->Read(key, value_out) == storage::RCOK)
         return Rc::OK;
     else
@@ -143,6 +202,7 @@ Rc get(TxnHandle &h, const std::string &key, std::string &value_out) {
 Rc put(TxnHandle &h, const std::string &key, const std::string &value) {
     if (!h.impl) return Rc::ERROR;
     TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (ctx->tree_mode) return Rc::ERROR;
     if ( ctx->txn->Write(key, value) == storage::RCOK)
         return Rc::OK;
     else
@@ -150,15 +210,55 @@ Rc put(TxnHandle &h, const std::string &key, const std::string &value) {
 
 }
 
+Rc tree_create_branch(TxnHandle &h, uint32_t parent_branch_id, uint32_t &branch_id_out) {
+    branch_id_out = UINT32_MAX;
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+    storage::RC rc = ctx->txn->tree_create_branch(parent_branch_id, branch_id_out);
+    if (rc == storage::RCOK) return Rc::OK;
+    if (rc == storage::Abort) return Rc::ABORT;
+    return Rc::ERROR;
+}
+
+Rc tree_get(TxnHandle &h, uint32_t branch_id, const std::string &key, std::string &value_out) {
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+    storage::RC rc = ctx->txn->tree_read(branch_id, key, value_out);
+    if (rc == storage::RCOK) return Rc::OK;
+    if (rc == storage::Abort) return Rc::ABORT;
+    return Rc::ERROR;
+}
+
+Rc tree_put(TxnHandle &h, uint32_t branch_id, const std::string &key, const std::string &value) {
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+    storage::RC rc = ctx->txn->tree_write(branch_id, key, value);
+    if (rc == storage::RCOK) return Rc::OK;
+    if (rc == storage::Abort) return Rc::ABORT;
+    return Rc::ERROR;
+}
+
+Rc tree_select_winner(TxnHandle &h, uint32_t branch_id) {
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+    storage::RC rc = ctx->txn->tree_select_winner(branch_id);
+    if (rc == storage::RCOK) return Rc::OK;
+    if (rc == storage::Abort) return Rc::ABORT;
+    return Rc::ERROR;
+}
+
 Rc commit(TxnHandle &h) {
     if (!h.impl) return Rc::ERROR;
     TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (ctx->tree_mode) return Rc::ERROR;
 
     storage::RC rc = ctx->txn->finish(storage::RCOK);
 
-    delete ctx->thd;
-    delete ctx;
-    h.impl = nullptr;
+    destroy_txn_handle(h);
 
     if (rc == storage::RCOK || rc == storage::Commit) {
         return Rc::OK;
@@ -166,15 +266,33 @@ Rc commit(TxnHandle &h) {
     return Rc::ABORT;
 }
 
+Rc tree_commit(TxnHandle &h) {
+    if (!h.impl) return Rc::ERROR;
+    TxnContext* ctx = static_cast<TxnContext*>(h.impl);
+    if (!ctx->tree_mode) return Rc::ERROR;
+
+    storage::RC rc = ctx->txn->tree_commit();
+    destroy_txn_handle(h);
+
+    if (rc == storage::RCOK || rc == storage::Commit) {
+        return Rc::OK;
+    }
+    if (rc == storage::Abort) {
+        return Rc::ABORT;
+    }
+    return Rc::ERROR;
+}
+
 Rc abort_txn(TxnHandle &h) {
     if (!h.impl) return Rc::ERROR;
     TxnContext* ctx = static_cast<TxnContext*>(h.impl);
 
-    ctx->txn->finish(storage::Abort);
-
-    delete ctx->thd;
-    delete ctx;
-    h.impl = nullptr;
+    if (ctx->tree_mode) {
+        (void)ctx->txn->tree_abort();
+    } else {
+        ctx->txn->finish(storage::Abort);
+    }
+    destroy_txn_handle(h);
 
     return Rc::OK;
 }

@@ -27,6 +27,18 @@ namespace
         return s;
     }
 
+    static bool parse_u32(const std::string &s, uint32_t &value_out) {
+        try {
+            size_t pos = 0;
+            unsigned long v = std::stoul(s, &pos, 10);
+            if (pos != s.size()) return false;
+            value_out = static_cast<uint32_t>(v);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
 }
 
 namespace server
@@ -34,6 +46,7 @@ namespace server
     void handle_client(int client_fd) {
         TxnHandle tx{};
         bool in_txn = false;
+        bool tree_mode = false;
 
         send_all(client_fd, "WELCOME DataAgentDB\n");
 
@@ -45,6 +58,7 @@ namespace server
                 if (in_txn) {
                     abort_txn(tx);
                     in_txn = false;
+                    tree_mode = false;
                 }
                 break;
             }
@@ -65,13 +79,31 @@ namespace server
                 auto rc = begin_txn(tx);
                 if (rc == Rc::OK) {
                     in_txn = true;
+                    tree_mode = false;
                     send_all(client_fd, "OK TXN " + std::to_string(tx.id) + "\n");
                 } else {
                     send_all(client_fd, "ERR START_FAIL\n");
                 }
+            } else if (cmd == "TSTART") {
+                if (in_txn) {
+                    send_all(client_fd, "ERR TXN_ALREADY_STARTED\n");
+                    continue;
+                }
+                auto rc = begin_tree_txn(tx);
+                if (rc == Rc::OK) {
+                    in_txn = true;
+                    tree_mode = true;
+                    send_all(client_fd, "OK TREE_TXN " + std::to_string(tx.id) + " ROOT 0\n");
+                } else {
+                    send_all(client_fd, "ERR TSTART_FAIL\n");
+                }
             } else if (cmd == "GET") {
                 if (!in_txn) {
                     send_all(client_fd, "ERR NO_ACTIVE_TXN\n");
+                    continue;
+                }
+                if (tree_mode) {
+                    send_all(client_fd, "ERR TREE_TXN_USE_TGET\n");
                     continue;
                 }
                 if (parts.size() != 2) {
@@ -87,6 +119,10 @@ namespace server
             } else if (cmd == "PUT") {
                 if (!in_txn) {
                     send_all(client_fd, "ERR NO_ACTIVE_TXN\n");
+                    continue;
+                }
+                if (tree_mode) {
+                    send_all(client_fd, "ERR TREE_TXN_USE_TPUT\n");
                     continue;
                 }
                 if (parts.size() < 3) {
@@ -107,11 +143,106 @@ namespace server
                     send_all(client_fd, "ERR NO_ACTIVE_TXN\n");
                     continue;
                 }
+                if (tree_mode) {
+                    send_all(client_fd, "ERR TREE_TXN_USE_TCOMMIT\n");
+                    continue;
+                }
                 auto rc = commit(tx);
                 in_txn = false;
+                tree_mode = false;
                 if (rc == Rc::OK) send_all(client_fd, "OK COMMIT\n");
                 else if (rc == Rc::ABORT) send_all(client_fd, "ERR ABORT\n");
                 else send_all(client_fd, "ERR COMMIT_FAIL\n");
+            } else if (cmd == "TBRANCH") {
+                if (!in_txn || !tree_mode) {
+                    send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
+                    continue;
+                }
+                if (parts.size() != 2) {
+                    send_all(client_fd, "ERR USAGE TBRANCH <parent_branch_id>\n");
+                    continue;
+                }
+                uint32_t parent_branch_id = 0;
+                if (!parse_u32(parts[1], parent_branch_id)) {
+                    send_all(client_fd, "ERR BAD_BRANCH_ID\n");
+                    continue;
+                }
+                uint32_t branch_id = 0;
+                auto rc = tree_create_branch(tx, parent_branch_id, branch_id);
+                if (rc == Rc::OK) send_all(client_fd, "OK BRANCH " + std::to_string(branch_id) + "\n");
+                else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
+                else send_all(client_fd, "ERR TBRANCH_FAIL\n");
+            } else if (cmd == "TGET") {
+                if (!in_txn || !tree_mode) {
+                    send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
+                    continue;
+                }
+                if (parts.size() != 3) {
+                    send_all(client_fd, "ERR USAGE TGET <branch_id> <key>\n");
+                    continue;
+                }
+                uint32_t branch_id = 0;
+                if (!parse_u32(parts[1], branch_id)) {
+                    send_all(client_fd, "ERR BAD_BRANCH_ID\n");
+                    continue;
+                }
+                std::string val;
+                auto rc = tree_get(tx, branch_id, parts[2], val);
+                if (rc == Rc::OK) send_all(client_fd, "OK VALUE " + val + "\n");
+                else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
+                else send_all(client_fd, "ERR TGET_FAIL\n");
+            } else if (cmd == "TPUT") {
+                if (!in_txn || !tree_mode) {
+                    send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
+                    continue;
+                }
+                if (parts.size() < 4) {
+                    send_all(client_fd, "ERR USAGE TPUT <branch_id> <key> <value>\n");
+                    continue;
+                }
+                uint32_t branch_id = 0;
+                if (!parse_u32(parts[1], branch_id)) {
+                    send_all(client_fd, "ERR BAD_BRANCH_ID\n");
+                    continue;
+                }
+                auto pos1 = line.find(' ');
+                auto pos2 = (pos1 == std::string::npos) ? std::string::npos : line.find(' ', pos1 + 1);
+                auto pos3 = (pos2 == std::string::npos) ? std::string::npos : line.find(' ', pos2 + 1);
+                std::string key = parts[2];
+                std::string value = (pos3 == std::string::npos) ? "" : line.substr(pos3 + 1);
+                auto rc = tree_put(tx, branch_id, key, value);
+                if (rc == Rc::OK) send_all(client_fd, "OK\n");
+                else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
+                else send_all(client_fd, "ERR TPUT_FAIL\n");
+            } else if (cmd == "TWINNER") {
+                if (!in_txn || !tree_mode) {
+                    send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
+                    continue;
+                }
+                if (parts.size() != 2) {
+                    send_all(client_fd, "ERR USAGE TWINNER <branch_id>\n");
+                    continue;
+                }
+                uint32_t branch_id = 0;
+                if (!parse_u32(parts[1], branch_id)) {
+                    send_all(client_fd, "ERR BAD_BRANCH_ID\n");
+                    continue;
+                }
+                auto rc = tree_select_winner(tx, branch_id);
+                if (rc == Rc::OK) send_all(client_fd, "OK WINNER\n");
+                else if (rc == Rc::ABORT) { in_txn = false; tree_mode = false; send_all(client_fd, "ERR ABORT\n"); }
+                else send_all(client_fd, "ERR TWINNER_FAIL\n");
+            } else if (cmd == "TCOMMIT") {
+                if (!in_txn || !tree_mode) {
+                    send_all(client_fd, "ERR NO_ACTIVE_TREE_TXN\n");
+                    continue;
+                }
+                auto rc = tree_commit(tx);
+                in_txn = false;
+                tree_mode = false;
+                if (rc == Rc::OK) send_all(client_fd, "OK COMMIT\n");
+                else if (rc == Rc::ABORT) send_all(client_fd, "ERR ABORT\n");
+                else send_all(client_fd, "ERR TCOMMIT_FAIL\n");
             } else if (cmd == "ABORT") {
                 if (!in_txn) {
                     send_all(client_fd, "ERR NO_ACTIVE_TXN\n");
@@ -119,11 +250,13 @@ namespace server
                 }
                 (void)abort_txn(tx);
                 in_txn = false;
+                tree_mode = false;
                 send_all(client_fd, "OK ABORT\n");
             } else if (cmd == "END" || cmd == "QUIT" || cmd == "EXIT") {
                 if (in_txn) {
                     abort_txn(tx);
                     in_txn = false;
+                    tree_mode = false;
                 }
                 send_all(client_fd, "BYE\n");
                 break;
